@@ -75,11 +75,11 @@ pub fn topics(w: &What) -> u32 {
     match w {
         What::Island(I::Pill) => PILL | MEDIA | TIMER | NOTES | ICONS | AGENDA | CLOCK | SOUND | LISTS,
         What::Island(I::Status) => CLOCK | NET | SOUND | POWER | WEATHER | PRIVACY,
-        What::Island(I::Tray) => TRAY | ICONS,
+        What::Island(I::Tray) | What::Widget(I::Tray) => TRAY | ICONS | VIEW,
         What::Island(I::ShowDesktop) => 0,
         What::Island(I::Apps) | What::Widget(I::Apps) => APPS | ICONS,
-        What::Island(I::Memory | I::Cpu | I::Disk | I::Network) => STATS,
-        What::Widget(I::Memory | I::Cpu | I::Disk | I::Network) => STATS | ICONS,
+        What::Island(I::Memory | I::Cpu | I::Gpu | I::Disk | I::Network) => STATS,
+        What::Widget(I::Memory | I::Cpu | I::Gpu | I::Disk | I::Network) => STATS | ICONS,
         What::Island(I::Ai) | What::Widget(I::Ai) => LIMITS | CLOCK,
         What::Island(I::Github) | What::Widget(I::Github) => GITHUB,
         What::Island(I::ScreenTime) | What::Widget(I::ScreenTime) => SCREEN | ICONS | VIEW,
@@ -138,6 +138,7 @@ pub fn key(st: &State, w: &What) -> Key {
                 Pill::Media => format!("m{}", st.track.as_ref().map_or("", |t| t.title.as_str())),
                 Pill::Shot => format!("s{}", st.shot.map_or(0, |s| s.id)),
                 Pill::Toast => st.toast.as_ref().map_or(String::new(), |t| format!("t{}{}", t.note.id, t.note.title)),
+                Pill::Lang => format!("l{}", st.lang.as_ref().map_or(0, |l| l.hkl)),
                 p => format!("{p:?}"),
             },
             String::new(),
@@ -146,9 +147,10 @@ pub fn key(st: &State, w: &What) -> Key {
         What::Home => ("home".into(), format!("{:?}", st.tab)),
         What::Clips => ("clips".into(), format!("{:?}", st.sort)),
         // The results are chrome, not a list, and the panel changes size: a page change.
-        What::Start => (format!("start{}", st.draft(Field::Search).is_empty()), String::new()),
+        What::Start => (format!("start{}", st.draft(Field::Search).is_empty()), st.start_folder.clone().unwrap_or_default()),
         What::Update => (format!("update{:?}", std::mem::discriminant(&st.update.stage)), String::new()),
         What::Settings(p) => ("settings".into(), format!("{p:?}")),
+        What::Widget(I::Tray) => (format!("tray_drawer_{}", st.tray_edit), String::new()),
         w => (format!("{w:?}"), String::new()),
     };
     Key { shell, content }

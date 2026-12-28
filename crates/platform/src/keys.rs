@@ -2,7 +2,7 @@
 //! rest of the program does, typing stays immediate.
 use crate::Post;
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering::Relaxed};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::System::Threading::*;
@@ -35,6 +35,14 @@ pub enum Key {
     Mute,
     /// A shortcut that belongs to Windows, but Windows did not get to see it. With Shift?
     Native(u16, bool),
+    /// A throttled key-press beat for the idle pill (`true` = left side, `false` = right side).
+    Tap(bool),
+    /// Check whether the foreground window's keyboard layout changed.
+    LangCheck,
+    /// Switch keyboard layout directly while Smooth's input window has focus (`true` = reverse).
+    SwitchLang(bool),
+    /// Clean release of Ctrl+Shift or Alt+Shift while Smooth's input window has focus.
+    SwitchLangChord,
 }
 
 /// Handle standalone Win while leaving Win combinations to Windows.
@@ -44,6 +52,16 @@ pub static ALT_TAB: AtomicBool = AtomicBool::new(false);
 pub static VOLUME: AtomicBool = AtomicBool::new(false);
 pub static CLIPS: AtomicBool = AtomicBool::new(false);
 pub static NOTES: AtomicBool = AtomicBool::new(false);
+/// Emit throttled `Key::Tap` signals when an interactive idle pill mode is active.
+pub static TAP: AtomicBool = AtomicBool::new(false);
+/// Emit throttled `Key::LangCheck` signals when more than one keyboard layout is installed.
+pub static LANG: AtomicBool = AtomicBool::new(false);
+/// True while one of Smooth's own input windows owns keyboard focus.
+pub static OWN_FOCUS: AtomicBool = AtomicBool::new(false);
+/// Windows layout toggle hotkey (`1` = Alt+Shift, `2` = Ctrl+Shift, `0` = none).
+pub static LANG_HOTKEY: AtomicU8 = AtomicU8::new(1);
+static LAST_TAP: AtomicU64 = AtomicU64::new(0);
+static LAST_LANG: AtomicU64 = AtomicU64::new(0);
 /// Set by the shell while the window switcher is open.
 pub static SWITCHING: AtomicBool = AtomicBool::new(false);
 static THREAD: AtomicU32 = AtomicU32::new(0);
@@ -75,6 +93,9 @@ struct Machine {
     alt: bool,
     shift: bool,
     alt_kept: bool,
+    /// Active modifier-only layout toggle chord (`1` = Alt+Shift, `2` = Ctrl+Shift).
+    mod_chord: u8,
+    mod_clean: bool,
     /// Windows does not know that Win is down, see `On::deaf`.
     hidden: bool,
     down: [bool; 256],
@@ -94,6 +115,8 @@ impl Default for Machine {
             alt: false,
             shift: false,
             alt_kept: false,
+            mod_chord: 0,
+            mod_clean: false,
             hidden: false,
             down: [false; 256],
             eaten: [false; 256],
@@ -115,6 +138,8 @@ struct On {
     clips: bool,
     notes: bool,
     switching: bool,
+    lang_switch: bool,
+    lang_hotkey: u8,
     /// Windows refuses the keys we would slip in. Some games see to that, even while they are minimised. Then the only
     /// way to keep its Start menu closed is not to tell it about Win at all.
     deaf: bool,
@@ -163,6 +188,10 @@ impl Machine {
             self.down[VK_LCONTROL.0 as usize] = false;
             self.down[VK_RCONTROL.0 as usize] = false;
         }
+        if self.mod_chord == 1 && (!h.alt || !h.shift) || self.mod_chord == 2 && (!h.ctrl || !h.shift) {
+            self.mod_chord = 0;
+            self.mod_clean = false;
+        }
     }
     /// A release has to go where the press went. If Windows saw one and not the other, the key
     /// would stay down for every program.
@@ -192,9 +221,13 @@ impl Machine {
     fn decide(&mut self, vk: u16, down: bool, was: bool, on: &On, now: u32) -> Verdict {
         let v = VIRTUAL_KEY(vk);
         let mut out = Verdict::default();
+        let ctrl_held = self.down[VK_LCONTROL.0 as usize] || self.down[VK_RCONTROL.0 as usize];
+        let shift_held = self.down[VK_LSHIFT.0 as usize] || self.down[VK_RSHIFT.0 as usize];
+        let alt_held = self.down[VK_LMENU.0 as usize] || self.down[VK_RMENU.0 as usize];
         match v {
             VK_LWIN | VK_RWIN => {
                 if down {
+                    self.mod_clean = false;
                     if !was && !self.win {
                         let with = self.alt || self.shift || self.down[VK_LCONTROL.0 as usize] || self.down[VK_RCONTROL.0 as usize];
                         (self.win, self.win_async, self.used, self.with, self.kept, self.win_at) = (true, false, false, with, false, now);
@@ -218,11 +251,25 @@ impl Machine {
                 return out;
             }
             VK_LMENU | VK_RMENU | VK_MENU => {
-                if !down {
+                if down {
+                    if self.mod_chord == 2 {
+                        self.mod_clean = false;
+                    } else if !was && on.lang_switch && on.lang_hotkey == 1 && !self.win && !ctrl_held && shift_held {
+                        (self.mod_chord, self.mod_clean) = (1, true);
+                    }
+                } else {
                     if on.switching {
                         out.key = Some(Key::SwitchDone);
                     }
                     out.mask = std::mem::take(&mut self.alt_kept);
+                    if !alt_held && self.mod_chord == 1 {
+                        let clean = std::mem::take(&mut self.mod_clean);
+                        self.mod_chord = 0;
+                        if clean && on.lang_switch && !on.switching {
+                            out.key = Some(Key::SwitchLangChord);
+                            out.mask = true;
+                        }
+                    }
                 }
                 self.alt = down;
                 if self.win {
@@ -231,15 +278,47 @@ impl Machine {
                 return out;
             }
             VK_LSHIFT | VK_RSHIFT | VK_SHIFT => {
+                if down && !was && on.lang_switch && !self.win {
+                    if on.lang_hotkey == 1 && alt_held && !ctrl_held {
+                        (self.mod_chord, self.mod_clean) = (1, true);
+                    } else if on.lang_hotkey == 2 && ctrl_held && !alt_held {
+                        (self.mod_chord, self.mod_clean) = (2, true);
+                    }
+                } else if !down && !shift_held && self.mod_chord != 0 {
+                    let chord = std::mem::take(&mut self.mod_chord);
+                    let clean = std::mem::take(&mut self.mod_clean);
+                    if clean && on.lang_switch && !on.switching {
+                        out.key = Some(Key::SwitchLangChord);
+                        if chord == 1 {
+                            self.alt_kept = true;
+                        }
+                    }
+                }
                 self.shift = down;
                 self.with |= self.win && down;
                 return out;
             }
             VK_LCONTROL | VK_RCONTROL | VK_CONTROL => {
+                if down {
+                    if self.mod_chord == 1 {
+                        self.mod_clean = false;
+                    } else if !was && on.lang_switch && on.lang_hotkey == 2 && !self.win && !alt_held && shift_held {
+                        (self.mod_chord, self.mod_clean) = (2, true);
+                    }
+                } else if !ctrl_held && self.mod_chord == 2 {
+                    let clean = std::mem::take(&mut self.mod_clean);
+                    self.mod_chord = 0;
+                    if clean && on.lang_switch && !on.switching {
+                        out.key = Some(Key::SwitchLangChord);
+                    }
+                }
                 self.used |= self.win && down;
                 return out;
             }
             _ => {}
+        }
+        if down {
+            self.mod_clean = false;
         }
         if on.volume && !self.win {
             let k = match v {
@@ -272,6 +351,7 @@ impl Machine {
             }
             if !self.alt && !ctrl {
                 let k = match vk {
+                    0x20 if on.lang_switch => Some(Key::SwitchLang(self.shift)),
                     0x56 if on.clips && !self.shift => Some(Key::Clips),
                     _ if !on.win => None,
                     0x31..=0x39 => Some(Key::App(vk as usize - 0x31, self.shift)),
@@ -353,6 +433,8 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                     clips: CLIPS.load(Relaxed),
                     notes: NOTES.load(Relaxed),
                     switching: SWITCHING.load(Relaxed),
+                    lang_switch: LANG.load(Relaxed) && OWN_FOCUS.load(Relaxed),
+                    lang_hotkey: LANG_HOTKEY.load(Relaxed),
                     // Tried out before it matters: once Windows has seen Win it is too late.
                     deaf: down && matches!(VIRTUAL_KEY(k.vkCode as u16), VK_LWIN | VK_RWIN) && !mask_key(),
                 };
@@ -366,6 +448,7 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                     if on.switching && !m.alt && !held(VK_MENU) {
                         // Alt was released where we could not see it.
                         SWITCHING.store(false, Relaxed);
+        OWN_FOCUS.store(false, Relaxed);
                         if let Some(p) = post.as_ref() {
                             p(Key::SwitchDone);
                         }
@@ -380,6 +463,55 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                             SWITCHING.store(true, Relaxed);
                         }
                         p(key);
+                    } else if TAP.load(Relaxed) && down && !injected {
+                        let now = GetTickCount64();
+                        if now.saturating_sub(LAST_TAP.load(Relaxed)) >= 45 {
+                            LAST_TAP.store(now, Relaxed);
+                            let vk = k.vkCode;
+                            let left = if vk == VK_SPACE.0 as u32 {
+                                now & 1 == 0
+                            } else {
+                                matches!(
+                                    vk as u8,
+                                    b'Q' | b'W' | b'E' | b'R' | b'T'
+                                        | b'A' | b'S' | b'D' | b'F' | b'G'
+                                        | b'Z' | b'X' | b'C' | b'V' | b'B'
+                                        | b'1' | b'2' | b'3' | b'4' | b'5'
+                                        | 0x09 | 0x14 | 0xA0 | 0xA2 | 0x1B
+                                )
+                            };
+                            if let Some(p) = post.as_ref() {
+                                p(Key::Tap(left));
+                            }
+                        }
+                    }
+                    if v.key.is_none()
+                        && LANG.load(Relaxed)
+                        && !down
+                        && !injected
+                        && matches!(
+                            VIRTUAL_KEY(k.vkCode as u16),
+                            VK_LSHIFT
+                                | VK_RSHIFT
+                                | VK_SHIFT
+                                | VK_LMENU
+                                | VK_RMENU
+                                | VK_MENU
+                                | VK_LCONTROL
+                                | VK_RCONTROL
+                                | VK_CONTROL
+                                | VK_SPACE
+                                | VK_LWIN
+                                | VK_RWIN
+                        )
+                    {
+                        let now = GetTickCount64();
+                        if now.saturating_sub(LAST_LANG.load(Relaxed)) >= 40 {
+                            LAST_LANG.store(now, Relaxed);
+                            if let Some(p) = post.as_ref() {
+                                p(Key::LangCheck);
+                            }
+                        }
                     }
                     v
                 });
@@ -430,13 +562,14 @@ pub fn stop() {
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
         SWITCHING.store(false, Relaxed);
+        OWN_FOCUS.store(false, Relaxed);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    const ALL: On = On { win_only: false, win: true, alt_tab: true, volume: true, clips: true, notes: true, switching: false, deaf: false };
+    const ALL: On = On { win_only: false, win: true, alt_tab: true, volume: true, clips: true, notes: true, switching: false, lang_switch: false, lang_hotkey: 1, deaf: false };
     fn run(m: &mut Machine, on: &On, keys: &[(u16, bool)]) -> Vec<Verdict> {
         keys.iter().map(|k| m.step(k.0, k.1, on, 0, false)).collect()
     }
@@ -444,6 +577,40 @@ mod tests {
     const ALT: u16 = VK_LMENU.0;
     const TAB: u16 = VK_TAB.0;
 
+    #[test]
+    fn win_space_switches_language_only_when_own_focus() {
+        let on = On { lang_switch: true, ..ALL };
+        let v = run(&mut Machine::default(), &on, &[(LWIN, true), (VK_SPACE.0, true), (VK_SPACE.0, false), (LWIN, false)]);
+        assert_eq!(v[1], Verdict { swallow: true, mask: true, key: Some(Key::SwitchLang(false)) });
+        assert!(v[2].swallow && v[2].key.is_none());
+        assert_eq!(v[3], Verdict { swallow: false, mask: true, key: None });
+
+        let v = run(&mut Machine::default(), &on, &[(LWIN, true), (VK_LSHIFT.0, true), (VK_SPACE.0, true), (VK_SPACE.0, false), (VK_LSHIFT.0, false), (LWIN, false)]);
+        assert_eq!(v[2], Verdict { swallow: true, mask: true, key: Some(Key::SwitchLang(true)) });
+        assert_eq!(v[5].key, None);
+
+        let v = run(&mut Machine::default(), &ALL, &[(LWIN, true), (VK_SPACE.0, true), (VK_SPACE.0, false), (LWIN, false)]);
+        assert!(v.iter().all(|x| *x == Verdict::default()));
+    }
+    #[test]
+    fn modifier_chords_switch_language_only_on_clean_release() {
+        let ctrl_shift = On { lang_switch: true, lang_hotkey: 2, ..ALL };
+        let v = run(&mut Machine::default(), &ctrl_shift, &[(VK_LCONTROL.0, true), (VK_LSHIFT.0, true), (VK_LSHIFT.0, false), (VK_LCONTROL.0, false)]);
+        assert_eq!(v[2].key, Some(Key::SwitchLangChord));
+        assert_eq!(v[3].key, None);
+
+        let dirty = run(&mut Machine::default(), &ctrl_shift, &[(VK_LCONTROL.0, true), (VK_LSHIFT.0, true), (VK_LEFT.0, true), (VK_LEFT.0, false), (VK_LSHIFT.0, false), (VK_LCONTROL.0, false)]);
+        assert!(dirty.iter().all(|x| x.key != Some(Key::SwitchLangChord)));
+
+        let alt_shift = On { lang_switch: true, lang_hotkey: 1, ..ALL };
+        let v = run(&mut Machine::default(), &alt_shift, &[(ALT, true), (VK_LSHIFT.0, true), (ALT, false), (VK_LSHIFT.0, false)]);
+        assert_eq!(v[2].key, Some(Key::SwitchLangChord));
+        assert!(v[2].mask);
+        assert_eq!(v[3].key, None);
+
+        let dirty_alt = run(&mut Machine::default(), &alt_shift, &[(ALT, true), (VK_LSHIFT.0, true), (TAB, true), (TAB, false), (ALT, false), (VK_LSHIFT.0, false)]);
+        assert!(dirty_alt.iter().all(|x| x.key != Some(Key::SwitchLangChord)));
+    }
     #[test]
     fn win_alone_opens_start_and_hides_it_from_windows() {
         let v = run(&mut Machine::default(), &ALL, &[(LWIN, true), (LWIN, true), (LWIN, false)]);
@@ -459,7 +626,7 @@ mod tests {
     }
     #[test]
     fn game_mode_keeps_win_combinations_native() {
-        let on = On { win_only: true, win: false, alt_tab: false, volume: false, clips: false, notes: false, switching: false, deaf: false };
+        let on = On { win_only: true, win: false, alt_tab: false, volume: false, clips: false, notes: false, switching: false, lang_switch: false, lang_hotkey: 1, deaf: false };
         for win in [LWIN, VK_RWIN.0] {
             let press = [(win, true), (win, false)];
             assert_eq!(run(&mut Machine::default(), &on, &press)[1], Verdict { swallow: false, mask: true, key: Some(Key::Win) });
@@ -508,7 +675,7 @@ mod tests {
     #[test]
     fn game_switcher_works_with_or_without_start() {
         for win_only in [false, true] {
-            let on = On { win_only, win: false, alt_tab: true, volume: false, clips: false, notes: false, switching: false, deaf: false };
+            let on = On { win_only, win: false, alt_tab: true, volume: false, clips: false, notes: false, switching: false, lang_switch: false, lang_hotkey: 1, deaf: false };
             let mut m = Machine::default();
             let start = run(&mut m, &on, &[(ALT, true), (TAB, true)]);
             assert_eq!(start[1], Verdict { swallow: true, mask: false, key: Some(Key::Switch(false)) });

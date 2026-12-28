@@ -219,6 +219,11 @@ pub fn front(h: isize) {
     crate::util::foreground(unsafe { GetLastActivePopup(hwnd(h)) });
 }
 
+/// Whether `h` is currently maximised.
+pub fn maximized(h: isize) -> bool {
+    unsafe { IsZoomed(hwnd(h)).as_bool() }
+}
+
 /// Let whoever wants to come to the front, as far as this is ours to give.
 pub fn let_forward() {
     unsafe {

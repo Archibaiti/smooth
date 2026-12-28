@@ -38,6 +38,10 @@ pub enum Grab {
     Text(Field, Slot),
     /// An app being moved along the bar.
     App(String, isize),
+    /// A tray icon being dragged on the bar, drawer, or Quick settings.
+    Tray { key: String, slot: Slot, win: isize },
+    /// A pinned app or folder being dragged inside Start.
+    StartPin { key: String, from_folder: Option<String>, slot: Slot, win: isize },
     Island(Island),
     /// A window hanging on the pointer by its picture.
     Window,
@@ -86,7 +90,7 @@ impl App {
     fn at_the_edge(&mut self, n: usize) {
         // What is full screen has the edge to itself: a video has buttons there, and in a game the
         // pointer goes anywhere without being seen.
-        if self.screens[n].side == Side::Here || self.waiting(Tick::Reveal) || self.covered.contains(&self.screens[n].m.id) {
+        if !self.screens[n].has_bar || self.screens[n].side == Side::Here || self.waiting(Tick::Reveal) || self.covered.contains(&self.screens[n].m.id) {
             return;
         }
         // While the bar is away, a panel in the middle of the screen hears the pointer too.
@@ -138,6 +142,28 @@ impl App {
                         self.grab = Grab::App(key, h);
                         self.drag_app(n, x);
                     }
+                    (slot, Some(key)) if far > APP_DRAG && key.starts_with("start:") => {
+                        let slot = *slot;
+                        let place = *place;
+                        let entry = key["start:".len()..].to_string();
+                        self.hide_tip();
+                        self.feel(n, slot, place, None);
+                        let from_folder = self.st.start_folder.clone();
+                        let pos = self.screens[n].surface(slot).map_or((0.0, 0.0), |s| (x - s.rect.x, y - s.rect.y));
+                        self.st.start_drag = Some(StartDrag { key: entry.clone(), from_folder: from_folder.clone(), target: None, after: false, group: false, outside_folder: false, pos });
+                        self.grab = Grab::StartPin { key: entry, from_folder, slot, win: h };
+                        self.dirty |= topic::VIEW;
+                        self.drag_start_pin(n, x, y);
+                    }
+                    (slot, Some(key)) if far > APP_DRAG => {
+                        let slot = *slot;
+                        let place = *place;
+                        self.hide_tip();
+                        self.squeeze(n, slot, false);
+                        self.feel(n, slot, place, None);
+                        self.grab = Grab::Tray { key, slot, win: h };
+                        self.drag_tray(n, x, y);
+                    }
                     (Slot::Bar(i), None) if far > ISLAND_DRAG && *i != Island::Pill && self.shown.panel.is_none() => {
                         let i = *i;
                         let place = *place;
@@ -172,6 +198,8 @@ impl App {
                 self.place_caret(n, slot, f, x, true);
             }
             Grab::App(..) => self.drag_app(n, x),
+            Grab::Tray { .. } => self.drag_tray(n, x, y),
+            Grab::StartPin { .. } => self.drag_start_pin(n, x, y),
             Grab::Island(i) => {
                 let i = *i;
                 self.drag_island(n, i, x);
@@ -475,6 +503,8 @@ impl App {
             }
             Grab::Slide(s, ..) => self.slide_end(&s),
             Grab::App(id, _) => self.drop_app(n, &id),
+            Grab::Tray { key, slot, .. } => self.drop_tray(n, &key, slot, Some((x, y))),
+            Grab::StartPin { slot, .. } => self.drop_start_pin(n, slot, true),
             Grab::Island(..) => {
                 self.shown.held = None;
                 self.dirty |= topic::VIEW;
@@ -501,6 +531,16 @@ impl App {
             Grab::App(id, win) => {
                 if let Some(n) = self.index(win) {
                     self.drop_app(n, &id);
+                }
+            }
+            Grab::Tray { key, slot, win } => {
+                if let Some(n) = self.index(win) {
+                    self.drop_tray(n, &key, slot, None);
+                }
+            }
+            Grab::StartPin { slot, win, .. } => {
+                if let Some(n) = self.index(win) {
+                    self.drop_start_pin(n, slot, false);
                 }
             }
             Grab::Island(..) => {
@@ -589,15 +629,180 @@ impl App {
             self.set(|c| c.bar.pins = Some(pins));
         }
     }
+    fn drag_tray(&mut self, n: usize, x: f32, y: f32) {
+        let Grab::Tray { key, slot, .. } = &self.grab else { return };
+        let (key, slot) = (key.clone(), *slot);
+        let sprite_key = format!("tray:{key}");
+        let scale = self.screens[n].scale;
+        let free_2d = slot != Slot::Bar(Island::Tray) || self.panel() == Some(&What::Widget(Island::Tray));
+        let _ = self.screens[n].with(&self.st, self.motion, slot, |_, s| {
+            if s.page.held.as_deref() != Some(sprite_key.as_str()) {
+                s.page.held = Some(sprite_key.clone());
+                s.page.raise_sprite(&sprite_key);
+            }
+            if free_2d {
+                s.page.carry_xy(&sprite_key, x - s.rect.x, y - s.rect.y, scale)
+            } else {
+                s.page.carry(&sprite_key, x - s.rect.x, scale)
+            }
+        });
+        if slot == Slot::Bar(Island::Tray) {
+            if self.panel() == Some(&What::Widget(Island::Tray)) && self.screens[n].surface(Slot::Pop).is_some_and(|p| p.rect.contains(x, y)) {
+                return;
+            }
+            let Some(s) = self.screens[n].surface(Slot::Bar(Island::Tray)) else { return };
+            let centres: Vec<(String, f32)> = s.page.out.spots.iter().filter_map(|p| Some((p.drag.clone()?, p.r.cx() + s.rect.x))).collect();
+            let Some(from) = centres.iter().position(|c| c.0 == key) else { return };
+            let to = drop_index(&centres.iter().map(|c| c.1).collect::<Vec<_>>(), from, x);
+            if to != from {
+                let target = &centres[to].0;
+                if let (Some(a), Some(b)) = (self.st.cfg.bar.tray_pins.iter().position(|k| *k == key), self.st.cfg.bar.tray_pins.iter().position(|k| k == target)) {
+                    move_item(&mut self.st.cfg.bar.tray_pins, a, b);
+                    self.dirty |= topic::TRAY;
+                }
+            }
+        } else {
+            let Some(s) = self.screens[n].surface(slot) else { return };
+            let spots: Vec<(String, Rect)> = s.page.out.spots.iter().filter_map(|p| Some((p.drag.clone()?, p.r.offset(s.rect.x, s.rect.y)))).collect();
+            let from = spots.iter().position(|c| c.0 == key);
+            let to = spots.iter().position(|(_, r)| r.contains(x, y));
+            if let (Some(from), Some(to)) = (from, to) {
+                if to != from {
+                    let visible: Vec<String> = self.st.ordered_tray().into_iter().map(|i| self.st.tray[i].pin_key.clone()).collect();
+                    let target = spots[to].0.clone();
+                    self.st.cfg.bar.move_tray_order(&visible, &key, &target);
+                    self.dirty |= topic::TRAY;
+                }
+            }
+        }
+    }
+    fn drop_tray(&mut self, n: usize, key: &str, slot: Slot, at: Option<(f32, f32)>) {
+        let _ = self.screens[n].with(&self.st, self.motion, slot, |_, s| s.page.held = None);
+        let mut dirty = topic::TRAY;
+        if let Some((x, y)) = at {
+            if slot != Slot::Bar(Island::Tray) && self.screens[n].island(Island::Tray).is_some_and(|r| r.inset(-6.0, -12.0).contains(x, y)) {
+                let idx = self.screens[n]
+                    .surface(Slot::Bar(Island::Tray))
+                    .and_then(|s| {
+                        s.page
+                            .out
+                            .spots
+                            .iter()
+                            .filter_map(|p| Some((p.drag.as_deref()?, p.r.cx() + s.rect.x)))
+                            .filter(|(k, _)| *k != key)
+                            .find(|(_, cx)| *cx >= x)
+                            .and_then(|(k, _)| self.st.cfg.bar.tray_pins.iter().position(|p| p == k))
+                    })
+                    .unwrap_or(self.st.cfg.bar.tray_pins.len());
+                self.st.cfg.bar.pin_tray_at(key, idx);
+                dirty |= topic::VIEW;
+            } else if slot == Slot::Bar(Island::Tray)
+                && self.panel() == Some(&What::Widget(Island::Tray))
+                && self.screens[n].surface(Slot::Pop).is_some_and(|p| p.rect.contains(x, y))
+            {
+                self.st.cfg.bar.unpin_tray(key);
+                dirty |= topic::VIEW;
+            }
+        }
+        self.dirty |= dirty;
+        self.unsaved.config = true;
+        self.after(Tick::Save, 400);
+    }
+    fn drag_start_pin(&mut self, n: usize, x: f32, y: f32) {
+        let Grab::StartPin { key, from_folder, slot, .. } = &self.grab else { return };
+        let (key, from_folder, slot) = (key.clone(), from_folder.clone(), *slot);
+        let scale = self.screens[n].scale;
+        let _ = self.screens[n].with(&self.st, self.motion, slot, |_, s| {
+            if s.page.held.as_deref() != Some("start-drag") {
+                s.page.held = Some("start-drag".into());
+                s.page.raise_sprite("start-drag");
+            }
+            s.page.carry_xy("start-drag", x - s.rect.x, y - s.rect.y, scale)
+        });
+        let Some(s) = self.screens[n].surface(slot) else { return };
+        let pos = (x - s.rect.x, y - s.rect.y);
+        let outside_folder = from_folder.is_some() && s.page.body_rect().is_some_and(|b| !b.offset(s.rect.x, s.rect.y).contains(x, y));
+        let mut target = None;
+        let mut after = false;
+        let mut group = false;
+        if !outside_folder {
+            let spots = s.page.body_spots();
+            if let Some((raw, r)) = spots.into_iter().find_map(|(k, r)| {
+                let entry = k.strip_prefix("start:")?.to_string();
+                let sr = r.offset(s.rect.x, s.rect.y);
+                (entry != key && sr.contains(x, y)).then_some((entry, sr))
+            }) {
+                let can_group = from_folder.is_none() && smooth_core::config::Bar::folder_id(&key).is_none();
+                group = can_group && (x - r.cx()).abs() <= r.w * 0.28;
+                after = x > r.cx();
+                target = Some(raw);
+            }
+        }
+        if let Some(d) = &mut self.st.start_drag {
+            let changed = d.target != target || d.after != after || d.group != group || d.outside_folder != outside_folder;
+            d.target = target;
+            d.after = after;
+            d.group = group;
+            d.outside_folder = outside_folder;
+            d.pos = pos;
+            if changed {
+                self.dirty |= topic::VIEW;
+            }
+        }
+    }
+    fn drop_start_pin(&mut self, n: usize, slot: Slot, commit: bool) {
+        let _ = self.screens[n].with(&self.st, self.motion, slot, |_, s| s.page.held = None);
+        let Some(drag) = self.st.start_drag.take() else { return };
+        if commit {
+            let fallback = self.st.pins().to_vec();
+            let mut keep_folder = true;
+            if let Some(fid) = &drag.from_folder {
+                if drag.outside_folder {
+                    self.set(|c| keep_folder = c.bar.remove_from_folder(&fallback, fid, &drag.key));
+                } else if let Some(target) = &drag.target {
+                    let fid = fid.clone();
+                    let key = drag.key.clone();
+                    let target = target.clone();
+                    let after = drag.after;
+                    self.set(|c| c.bar.move_in_folder(&fid, &key, &target, after));
+                }
+                if !keep_folder && self.st.start_folder.as_deref() == Some(fid.as_str()) {
+                    self.st.start_folder = None;
+                }
+            } else if let Some(target) = &drag.target {
+                let key = drag.key.clone();
+                let target = target.clone();
+                if drag.group {
+                    let name = tr("Folder").to_string();
+                    self.set(|c| {
+                        c.bar.group_start_apps(&fallback, &key, &target, &name);
+                    });
+                } else {
+                    let after = drag.after;
+                    self.set(|c| c.bar.move_start_entry(&fallback, &key, &target, after));
+                }
+            }
+            crate::search::pins_changed(&mut self.st);
+        }
+        self.dirty |= topic::VIEW;
+    }
     fn drag_island(&mut self, n: usize, i: Island, x: f32) {
         self.shown.held = Some((i, x));
         self.dirty |= topic::VIEW;
         // The first island to the right of the pointer comes after it.
         let next = self.screens[n].bar.iter().filter(|b| b.0 != i && b.1.rect.cx() > x).min_by(|a, b| a.1.rect.x.total_cmp(&b.1.rect.x)).map(|b| b.0);
         let mut order = self.st.cfg.bar.order.clone();
-        order.retain(|o| *o != i);
-        let at = next.and_then(|k| order.iter().position(|o| *o == k)).unwrap_or(order.len());
-        order.insert(at, i);
+        if self.st.cfg.stats.combined && i.is_stat() {
+            // Keep all monitoring islands contiguous so the combined capsule host does not jump while dragging.
+            let group: Vec<Island> = order.iter().copied().filter(|o| o.is_stat()).collect();
+            order.retain(|o| !o.is_stat());
+            let at = next.and_then(|k| order.iter().position(|o| *o == k)).unwrap_or(order.len());
+            order.splice(at..at, group);
+        } else {
+            order.retain(|o| *o != i);
+            let at = next.and_then(|k| order.iter().position(|o| *o == k)).unwrap_or(order.len());
+            order.insert(at, i);
+        }
         if order != self.st.cfg.bar.order {
             self.set(|c| c.bar.order = order);
         }
@@ -801,6 +1006,10 @@ impl App {
             VK_ESCAPE if menu => return self.close_menu(),
             VK_ESCAPE => {
                 match self.st.field {
+                    Some(Field::FolderName) => {
+                        self.commit_field();
+                        self.set_field(Some(Field::Search));
+                    }
                     Some(f) if !self.st.draft(f).is_empty() && matches!(f, Field::Search | Field::Filter | Field::Clips) => {
                         self.st.drafts.insert(f, TextBox::default());
                         self.dirty |= topic::EDIT;
@@ -809,6 +1018,10 @@ impl App {
                     Some(Field::WifiPassword) => {
                         self.set_field(None);
                         self.forget_password();
+                        self.dirty |= topic::VIEW;
+                    }
+                    _ if self.panel() == Some(&What::Start) && self.st.start_folder.is_some() && self.st.draft(Field::Search).is_empty() => {
+                        self.st.start_folder = None;
                         self.dirty |= topic::VIEW;
                     }
                     _ => self.close(true),
@@ -1042,8 +1255,39 @@ impl App {
         };
         match k {
             Key::Win => toggle(self, What::Start, true),
+            Key::Tap(left) => self.on_tap(left),
+            Key::LangCheck => self.after(Tick::Lang, 45),
+            Key::SwitchLang(rev) => self.switch_lang(rev),
+            Key::SwitchLangChord => {
+                self.lang_chord = Some(self.st.lang.as_ref().map_or_else(|| util::own_layout().hkl, |l| l.hkl));
+                self.later(Tick::Lang, 25);
+            }
             Key::Search => toggle(self, What::Start, false),
-            Key::Clips => toggle(self, What::Clips, false),
+            Key::Clips => {
+                if self.st.cfg.general.clips_at == smooth_core::config::ClipsAt::Cursor {
+                    let (sx, sy) = smooth_platform::util::caret_or_cursor();
+                    let mon = smooth_platform::util::monitor_at(sx, sy);
+                    let target = if self.screen(mon).is_some() { mon } else { self.here() };
+                    let from = self.screen(target).map(|s| {
+                        let (lx, ly) = s.desktop_point(sx, sy);
+                        smooth_core::rect(lx, ly, 0.0, 0.0)
+                    });
+                    if self.panel() == Some(&What::Clips) && !self.soft {
+                        if self.shown.panel.as_ref().is_some_and(|p| p.monitor == target) {
+                            self.close(true);
+                        } else {
+                            let before = self.before;
+                            self.close(false);
+                            self.before = before;
+                            self.open(What::Clips, Some(target), from);
+                        }
+                    } else {
+                        self.open(What::Clips, Some(target), from);
+                    }
+                } else {
+                    toggle(self, What::Clips, false);
+                }
+            }
             Key::Sound => toggle(self, What::Quick(Quick::Sound), false),
             Key::Quick => toggle(self, What::Quick(Quick::Main), false),
             Key::Notifications => {
@@ -1057,9 +1301,13 @@ impl App {
                 }
             }
             Key::Tray => {
-                self.open(What::Quick(Quick::Main), Some(self.here()), None);
-                // The icons only have places once Quick settings has been painted.
-                self.focus_tray = true;
+                if self.st.cfg.bar.tray_drawer {
+                    toggle(self, What::Widget(Island::Tray), false);
+                } else {
+                    self.open(What::Quick(Quick::Main), Some(self.here()), None);
+                    // The icons only have places once Quick settings has been painted.
+                    self.focus_tray = true;
+                }
             }
             Key::App(n, new) => {
                 // Counted along the bar of the main screen, whatever the others show.

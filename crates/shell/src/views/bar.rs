@@ -5,7 +5,7 @@ use smooth_compose::painter::Shared;
 use smooth_compose::Align;
 use smooth_core::agents::Phase;
 use smooth_core::color::{Color, Palette};
-use smooth_core::config::{Ai, Count, Detail, DiskShows, Island};
+use smooth_core::config::{Ai, Count, Detail, DiskShows, Edge, Island, MemShows, PillIdle, StatsDetail, StatsSize, StatsStyle};
 use smooth_core::date::{countdown, minutes, Date};
 use smooth_core::feeds::Sky;
 use smooth_core::i18n::{plural, span, tr, weekday_short};
@@ -90,10 +90,33 @@ fn detail(st: &State, i: Island) -> String {
     let s = &st.stats;
     match i {
         Island::Memory if s.mem_total > 0 => format!("{}, {}", percent(s.mem_used as f32 / s.mem_total as f32), bytes(s.mem_used)),
-        Island::Cpu => percent(s.cpu),
+        Island::Cpu => {
+            let mut parts = vec![percent(s.cpu)];
+            if s.cpu_mhz > 0 {
+                parts.push(format!("{:.2} GHz", s.cpu_mhz as f32 / 1000.0));
+            }
+            if s.processes > 0 {
+                parts.push(format!("{}", s.processes));
+            }
+            parts.join(", ")
+        }
+        Island::Gpu => s.gpu.as_ref().map_or_else(
+            || tr("GPU").into(),
+            |gpu| {
+                let mut parts = vec![percent(gpu.load)];
+                if gpu.temp_c > 0 {
+                    parts.push(format!("{}°C", gpu.temp_c));
+                }
+                if gpu.vram_total > 0 {
+                    parts.push(format!("{}/{}", bytes(gpu.vram_used), bytes(gpu.vram_total)));
+                }
+                parts.join(", ")
+            },
+        ),
         Island::Disk => s.disks.first().map_or(String::new(), |d| match st.cfg.bar.disk {
             DiskShows::Free => format!("{}: {}", d.letter, tr("{} free").replace("{}", &bytes(d.free))),
             DiskShows::Activity => format!("{}: {}", d.letter, tr("{} active").replace("{}", &percent(d.busy))),
+            DiskShows::Speed => format!("{}: R {} · W {}", d.letter, speed(d.read_bps), speed(d.write_bps)),
         }),
         Island::Network => format!("{} {}, {} {}", tr("Download"), speed(s.down), tr("Upload"), speed(s.up)),
         Island::Ai => {
@@ -106,8 +129,23 @@ fn detail(st: &State, i: Island) -> String {
     }
 }
 
+/// Enabled hardware monitoring islands in bar order.
+pub fn combined_stats(st: &State) -> Vec<Island> {
+    st.cfg.bar.order.iter().copied().filter(|i| i.is_stat()).collect()
+}
+/// When combined monitoring is enabled, the first stat island hosts all of them.
+pub fn stats_host(st: &State) -> Option<Island> {
+    st.cfg.stats.combined.then(|| combined_stats(st).into_iter().next()).flatten()
+}
+fn is_combined_host(st: &State, i: Island) -> bool {
+    st.cfg.stats.combined && stats_host(st) == Some(i) && combined_stats(st).len() > 1
+}
+
 /// Islands that are one big button: what they are called and what they open.
 fn whole(st: &State, i: Island) -> Option<(String, Act)> {
+    if is_combined_host(st, i) {
+        return None;
+    }
     let w = |s: &'static str| Some((tr(s).to_string(), Act::Toggle(What::Widget(i))));
     match i {
         Island::Pill => Some(match st.pill() {
@@ -129,10 +167,12 @@ fn whole(st: &State, i: Island) -> Option<(String, Act)> {
             Pill::Shot => (tr("Screenshot").into(), Act::Open(What::Shot)),
             Pill::Code => (format!("{}: {}", tr("Copy"), st.code.as_ref()?.digits), Act::CopyCode),
             Pill::Media => (st.track.as_ref().map(|t| format!("{} – {}", t.title, t.artist))?, Act::Toggle(What::Home)),
+            Pill::Lang => (tr("Keyboard layout").to_string(), Act::NextLang),
             _ => (tr("Home").to_string(), Act::Toggle(What::Home)),
         }),
         Island::Memory => w("Memory"),
         Island::Cpu => w("Processor"),
+        Island::Gpu => w("GPU"),
         Island::Disk => w("Disks"),
         Island::Network => w("Network"),
         Island::Ai => w("AI limits"),
@@ -182,12 +222,196 @@ pub fn speed(v: f64) -> String {
     format!("{}{}", bytes(v as u64), tr("/s"))
 }
 
-fn gauge(f: &mut Flow, v: f32, glyph: char) {
+fn gauge_sized(f: &mut Flow, v: f32, glyph: char, box_w: f32, radius: f32, stroke: f32, icon_sz: f32) {
     let c = f.c;
-    f.add(24.0, |ui, r| {
-        ui.p.ring(r.cx(), r.cy(), 11.0, 2.4, v, load_color(&c, v), c.track);
-        ui.p.icon(glyph, r, 10.0, c.dim);
+    f.add(box_w, |ui, r| {
+        ui.p.ring(r.cx(), r.cy(), radius, stroke, v, load_color(&c, v), c.track);
+        ui.p.icon(glyph, r, icon_sz, c.dim);
     });
+}
+
+fn draw_stat(f: &mut Flow, st: &State, which: Island) {
+    let c = f.c;
+    let sc = &st.cfg.stats;
+    let (font, sub, gap, box_w, rad, stroke, icon_sz, chart_w) = match sc.size {
+        StatsSize::Compact => (11.5, 11.0, 5.0, 20.0, 8.5, 2.0, 8.5, 34.0),
+        StatsSize::Normal => (13.0, 12.5, 7.0, 24.0, 11.0, 2.4, 10.0, 52.0),
+        StatsSize::Wide => (14.0, 13.0, 9.0, 26.0, 12.0, 2.6, 11.0, 76.0),
+    };
+    let draw_gauge = |f: &mut Flow, v: f32, glyph: char| match sc.style {
+        StatsStyle::Minimal => f.icon(glyph, font, c.dim),
+        StatsStyle::Bars | StatsStyle::Graphs => gauge_sized(f, v, glyph, box_w, rad, stroke, icon_sz),
+    };
+    match which {
+        Island::Memory => {
+            let s = &st.stats;
+            let v = if s.mem_total > 0 { s.mem_used as f32 / s.mem_total as f32 } else { 0.0 };
+            draw_gauge(f, v, g::MEMORY);
+            f.gap(gap);
+            f.sized(&percent(v), "88%", font, 600, c.text);
+            if sc.detail != StatsDetail::Less {
+                f.gap((gap - 1.0).max(4.0));
+                match sc.mem_shows {
+                    MemShows::Used if sc.detail == StatsDetail::More => {
+                        let txt = format!("{}/{}", bytes(s.mem_used), bytes(s.mem_total));
+                        let like = format!("{}/{}", bytes(s.mem_total), bytes(s.mem_total));
+                        f.sized(&txt, &like, sub, 400, c.dim);
+                    }
+                    MemShows::Used => f.sized(&bytes(s.mem_used), &bytes(s.mem_total), sub, 400, c.dim),
+                    MemShows::Free => f.text(&format!("{} {}", bytes(s.mem_avail), tr("free")), sub, 400, c.dim),
+                    MemShows::UsedTotal => {
+                        let txt = format!("{}/{}", bytes(s.mem_used), bytes(s.mem_total));
+                        let like = format!("{}/{}", bytes(s.mem_total), bytes(s.mem_total));
+                        f.sized(&txt, &like, sub, 400, c.dim);
+                    }
+                    MemShows::Commit => f.sized(&bytes(s.mem_commit), &bytes(s.mem_commit_limit.max(s.mem_total)), sub, 400, c.dim),
+                }
+            }
+        }
+        Island::Cpu => {
+            let v = st.stats.cpu;
+            match sc.style {
+                StatsStyle::Bars => gauge_sized(f, v, g::CPU, box_w, rad, stroke, icon_sz),
+                StatsStyle::Minimal | StatsStyle::Graphs => f.icon(g::CPU, font + 2.0, c.dim),
+            }
+            f.gap(gap);
+            f.sized(&percent(v), "88%", font, 600, c.text);
+            if sc.style == StatsStyle::Graphs && sc.detail != StatsDetail::Less {
+                f.gap(gap + 1.0);
+                f.add(chart_w, |ui, r| {
+                    let mut h: Vec<f32> = st.cpu.iter().copied().collect();
+                    while h.len() < 30 {
+                        h.insert(0, 0.0);
+                    }
+                    ui.p.chart(rect(r.x, 11.0, r.w, r.h - 22.0), &h[h.len() - 30..], 1.6, load_color(&c, v), true);
+                });
+            }
+            if sc.cpu_freq && st.stats.cpu_mhz > 0 {
+                f.gap(gap);
+                f.sized(&format!("{:.2} GHz", st.stats.cpu_mhz as f32 / 1000.0), "8.88 GHz", sub, 400, c.dim);
+            }
+            if sc.cpu_procs && st.stats.processes > 0 {
+                f.gap(gap);
+                f.sized(&format!("{}", st.stats.processes), "888", sub, 400, c.dim);
+            }
+            if sc.cpu_uptime && st.stats.uptime_secs > 0 {
+                f.gap(gap);
+                f.text(&span(st.stats.uptime_secs as i64), sub, 400, c.dim);
+            }
+        }
+        Island::Gpu => {
+            if let Some(gpu) = &st.stats.gpu {
+                match sc.style {
+                    StatsStyle::Bars => gauge_sized(f, gpu.load, g::SCREEN, box_w, rad, stroke, icon_sz),
+                    StatsStyle::Minimal | StatsStyle::Graphs => f.icon(g::SCREEN, font + 1.0, c.dim),
+                }
+                let any = sc.gpu_load || sc.gpu_temp || sc.gpu_vram || sc.gpu_power || sc.gpu_clock;
+                if sc.gpu_load || !any {
+                    f.gap(gap);
+                    f.sized(&percent(gpu.load), "88%", font, 600, c.text);
+                }
+                if sc.style == StatsStyle::Graphs && sc.detail != StatsDetail::Less {
+                    f.gap(gap + 1.0);
+                    f.add(chart_w, |ui, r| {
+                        let mut h: Vec<f32> = st.gpu.iter().copied().collect();
+                        while h.len() < 30 {
+                            h.insert(0, 0.0);
+                        }
+                        ui.p.chart(rect(r.x, 11.0, r.w, r.h - 22.0), &h[h.len() - 30..], 1.6, load_color(&c, gpu.load), true);
+                    });
+                }
+                if sc.gpu_temp && gpu.temp_c > 0 {
+                    let col = if gpu.temp_c >= 85 {
+                        c.bad
+                    } else if gpu.temp_c >= 75 {
+                        c.warn
+                    } else {
+                        c.dim
+                    };
+                    f.gap(gap);
+                    f.sized(&format!("{}°", gpu.temp_c), "88°", sub, 400, col);
+                }
+                if sc.gpu_vram && gpu.vram_total > 0 {
+                    f.gap(gap);
+                    if sc.detail == StatsDetail::More {
+                        let txt = format!("{}/{}", bytes(gpu.vram_used), bytes(gpu.vram_total));
+                        let like = format!("{}/{}", bytes(gpu.vram_total), bytes(gpu.vram_total));
+                        f.sized(&txt, &like, sub, 400, c.dim);
+                    } else {
+                        f.sized(&bytes(gpu.vram_used), &bytes(gpu.vram_total), sub, 400, c.dim);
+                    }
+                }
+                if sc.gpu_power && gpu.power_w > 0.0 {
+                    f.gap(gap);
+                    f.sized(&format!("{:.0} W", gpu.power_w), "888 W", sub, 400, c.dim);
+                }
+                if sc.gpu_clock && gpu.clock_mhz > 0 {
+                    f.gap(gap);
+                    f.sized(&format!("{} MHz", gpu.clock_mhz), "8888 MHz", sub, 400, c.dim);
+                }
+            } else {
+                f.icon(g::SCREEN, font + 1.0, c.dim);
+                f.gap(gap);
+                f.text(tr("GPU"), font, 400, c.dim);
+            }
+        }
+        Island::Disk => {
+            let d = st.stats.disks.first().cloned().unwrap_or_default();
+            let used = if d.total > 0 { 1.0 - d.free as f32 / d.total as f32 } else { 0.0 };
+            match st.cfg.bar.disk {
+                DiskShows::Free => {
+                    draw_gauge(f, used, g::DISK);
+                    f.gap(gap);
+                    f.text(&bytes(d.free), font, 600, c.text);
+                    if sc.detail == StatsDetail::Normal {
+                        f.gap((gap - 2.0).max(3.0));
+                        f.text(tr("free"), sub, 400, c.dim);
+                    } else if sc.detail == StatsDetail::More {
+                        f.gap((gap - 1.0).max(4.0));
+                        f.sized(&percent(d.busy), "88%", sub, 400, c.dim);
+                    }
+                }
+                DiskShows::Activity => {
+                    draw_gauge(f, d.busy, g::DISK);
+                    f.gap(gap);
+                    f.sized(&percent(d.busy), "88%", font, 600, c.text);
+                    if sc.detail == StatsDetail::More {
+                        f.gap((gap - 1.0).max(4.0));
+                        f.text(&bytes(d.free), sub, 400, c.dim);
+                    }
+                }
+                DiskShows::Speed => {
+                    draw_gauge(f, d.busy, g::DISK);
+                    f.gap(gap);
+                    f.text("R", font, 600, c.accent);
+                    f.gap((gap - 3.0).max(2.0));
+                    f.sized(&speed(d.read_bps), "88.8 MB/s", sub, 400, c.text);
+                    if sc.detail != StatsDetail::Less {
+                        f.gap(gap);
+                        f.text("W", font, 600, c.good);
+                        f.gap((gap - 3.0).max(2.0));
+                        f.sized(&speed(d.write_bps), "88.8 MB/s", sub, 400, c.text);
+                    }
+                }
+            }
+        }
+        Island::Network => {
+            f.text("↓", font, 600, c.accent);
+            f.gap((gap - 3.0).max(2.0));
+            f.sized(&speed(st.stats.down), "88.8 MB/s", sub, 400, c.text);
+            if sc.net_up && sc.detail != StatsDetail::Less {
+                f.gap(gap + 1.0);
+                f.text("↑", font, 600, c.good);
+                f.gap((gap - 3.0).max(2.0));
+                f.sized(&speed(st.stats.up), "88.8 MB/s", sub, 400, c.text);
+            }
+            if sc.net_totals {
+                f.gap(gap + 1.0);
+                f.text(&bytes(st.stats.net_rx_total.saturating_add(st.stats.net_tx_total)), sub, 400, c.dim);
+            }
+        }
+        _ => {}
+    }
 }
 
 pub fn sky_glyph(s: Sky, day: bool) -> &'static str {
@@ -240,21 +464,34 @@ fn pinned_tray(st: &State) -> impl Iterator<Item = usize> + '_ {
 }
 
 fn tray(f: &mut Flow, st: &State, ctx: Ctx) {
+    let any_avail = st.tray.iter().any(|t| t.available());
     let pins: Vec<_> = pinned_tray(st).collect();
-    if pins.is_empty() {
+    let drawer = st.cfg.bar.tray_drawer && any_avail;
+    if !drawer && pins.is_empty() {
         return;
     }
     let slots = ((ctx.w * 0.18 / 32.0) as usize).max(2);
     let visible = if pins.len() > slots { slots - 1 } else { pins.len() };
     f.gap(5.0);
+    if drawer {
+        let chevron = if st.cfg.bar.edge == Edge::Bottom { g::UP } else { g::DOWN };
+        f.add(32.0, |ui, r| {
+            let q = r.center(32.0, 32.0);
+            ui.p.icon(chevron, q, 12.0, ui.c.text);
+            let s = ui.spot(q, tr("Show hidden icons"), 11.0, Act::Toggle(What::Widget(Island::Tray)));
+            s.alt = Act::Open(What::Menu(Menu::Bar));
+            s.tip = Some(tr("Show hidden icons").into());
+        });
+    }
     for &i in &pins[..visible] {
         f.add(32.0, |ui, r| super::quick::tray_icon(ui, i, r.center(32.0, 32.0)));
     }
     if visible < pins.len() {
+        let overflow = if drawer { Act::Toggle(What::Widget(Island::Tray)) } else { Act::Open(What::Quick(Quick::Main)) };
         f.add(36.0, |ui, r| {
             let q = r.center(36.0, 32.0);
             ui.center(&format!("+{}", pins.len() - visible), q, 12.0, 600, ui.c.dim);
-            ui.spot(q, tr("In the background"), 11.0, Act::Open(What::Quick(Quick::Main)));
+            ui.spot(q, tr("In the background"), 11.0, overflow);
         });
     }
     f.gap(5.0);
@@ -316,62 +553,59 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                 f.gap(7.0);
                 f.sized(&st.clock(minutes(st.now)), &st.clock(20 * 60), 13.5, 600, c.text);
             });
+            if st.layouts.len() > 1 {
+                if let Some(lang) = st.lang.as_ref().or_else(|| st.layouts.first()) {
+                    let switching = st.lang_until.is_some_and(|t| t > std::time::Instant::now());
+                    chunk(f, tr("Keyboard layout"), lang.name.clone(), Act::NextLang, &mut |f| {
+                        let col = if switching { c.accent } else { c.text };
+                        let w = f.sh.measure("WW", 12.5, 600, None).0.max(f.sh.measure(&lang.code, 12.5, 600, None).0).ceil() + 8.0;
+                        f.add(w, |ui, r| {
+                            if switching {
+                                ui.p.fill(r.center(w, 22.0), 7.0, c.accent.alpha(0.22));
+                            }
+                            ui.center(&lang.code, r, 12.5, 600, col);
+                        });
+                    });
+                }
+            }
             f.gap(6.0);
             return;
         }
         _ => {}
     }
+    if is_combined_host(st, i) {
+        let stats = combined_stats(st);
+        let pad = match st.cfg.stats.size {
+            StatsSize::Compact => 6.0,
+            StatsSize::Normal => 9.0,
+            StatsSize::Wide => 11.0,
+        };
+        f.gap(4.0);
+        for (idx, sub) in stats.iter().copied().enumerate() {
+            let from = f.x;
+            f.gap(pad);
+            draw_stat(f, st, sub);
+            f.gap(pad);
+            let r = rect(from, 4.0, f.x - from, f.h - 8.0);
+            if let Some(ui) = &mut f.ui {
+                let s = ui.spot(r, super::settings::island_name(sub), 16.0, Act::Toggle(What::Widget(sub)));
+                s.alt = Act::Open(What::Menu(Menu::Bar));
+                s.detail = detail(st, sub);
+            }
+            if idx + 1 < stats.len() {
+                f.add(1.0, |ui, lr| ui.p.fill(rect(lr.x, 10.0, 1.0, lr.h - 20.0), 0.0, c.line));
+            }
+        }
+        f.gap(4.0);
+        return;
+    }
     f.gap(10.0);
+    if i.is_stat() {
+        draw_stat(f, st, i);
+        f.gap(14.0);
+        return;
+    }
     match i {
-        Island::Memory => {
-            let s = &st.stats;
-            let v = if s.mem_total > 0 { s.mem_used as f32 / s.mem_total as f32 } else { 0.0 };
-            gauge(f, v, g::MEMORY);
-            f.gap(8.0);
-            f.sized(&percent(v), "88%", 13.0, 600, c.text);
-            f.gap(6.0);
-            f.sized(&bytes(s.mem_used), &bytes(s.mem_total), 12.5, 400, c.dim);
-        }
-        Island::Cpu => {
-            let v = st.stats.cpu;
-            f.icon(g::CPU, 15.0, c.dim);
-            f.gap(7.0);
-            f.sized(&percent(v), "88%", 13.0, 600, c.text);
-            f.gap(8.0);
-            f.add(52.0, |ui, r| {
-                let mut h: Vec<f32> = st.cpu.iter().copied().collect();
-                while h.len() < 30 {
-                    h.insert(0, 0.0);
-                }
-                ui.p.chart(rect(r.x, 11.0, r.w, r.h - 22.0), &h[h.len() - 30..], 1.6, load_color(&c, v), true);
-            });
-        }
-        Island::Disk => {
-            let d = st.stats.disks.first().cloned().unwrap_or_default();
-            match st.cfg.bar.disk {
-                DiskShows::Free => {
-                    let v = if d.total > 0 { 1.0 - d.free as f32 / d.total as f32 } else { 0.0 };
-                    gauge(f, v, g::DISK);
-                    f.gap(8.0);
-                    f.text(&bytes(d.free), 13.0, 600, c.text);
-                    f.gap(5.0);
-                    f.text(tr("free"), 12.5, 400, c.dim);
-                }
-                DiskShows::Activity => {
-                    gauge(f, d.busy, g::DISK);
-                    f.gap(8.0);
-                    f.sized(&percent(d.busy), "88%", 13.0, 600, c.text);
-                }
-            }
-        }
-        Island::Network => {
-            for (glyph, v) in [('↓', st.stats.down), ('↑', st.stats.up)] {
-                f.text(&glyph.to_string(), 13.0, 600, c.accent);
-                f.gap(4.0);
-                f.sized(&speed(v), "88.8 MB/s", 12.5, 400, c.text);
-                f.gap(if glyph == '↓' { 8.0 } else { 0.0 });
-            }
-        }
         Island::Ai => {
             let mut any = false;
             let cfg = &st.cfg.ai;
@@ -552,15 +786,177 @@ pub fn shot_place(st: &State) -> Option<Rect> {
     Some(rect(SHOT_GAP, (PILL_H - SHOT_H) / 2.0, w, SHOT_H))
 }
 
+fn draw_bongo_cat(ui: &mut Ui, r: Rect, st: &State) {
+    let c = ui.c;
+    let ox = r.x;
+    let oy = r.y;
+    let pt = |x: f32, y: f32| (ox + x, oy + y);
+    let paw = st.tap_paw;
+    let excited = st.tap_streak >= 8 && paw != 0;
+
+    // Desk line & subtle shadow strip.
+    let desk_y = oy + 34.0;
+    ui.p.fill(rect(ox + 2.0, desk_y, 48.0, 4.0), 2.0, c.track);
+    ui.p.line(pt(4.0, 34.0), pt(48.0, 34.0), 1.0, c.rim.alpha(0.35));
+
+    // Mini keyboard (left) & mouse (right, nudges slightly on right paw tap).
+    let kb_y = oy + 30.5 + if paw == 1 { 0.8 } else { 0.0 };
+    ui.p.fill(rect(ox + 5.0, kb_y, 17.0, 4.0), 1.4, c.dim.alpha(0.45));
+    for k in 0..4 {
+        let kx = ox + 7.0 + k as f32 * 3.5;
+        let hit = paw == 1 && (st.tap_seq as usize + k).is_multiple_of(3);
+        ui.p.fill(rect(kx, kb_y + 1.0, 2.4, 1.5), 0.5, if hit { c.accent } else { c.text.alpha(0.6) });
+    }
+    let mx = ox + 36.0 + if paw == 2 { 1.1 } else { 0.0 };
+    ui.p.fill(rect(mx, oy + 29.8, 8.5, 4.7), 2.2, if paw == 2 { c.accent } else { c.dim.alpha(0.55) });
+
+    // Cat ears (outer + accent inner).
+    ui.p.poly(&[pt(17.0, 17.5), pt(18.5, 9.5), pt(24.0, 14.5)], c.text);
+    ui.p.poly(&[pt(35.0, 17.5), pt(33.5, 9.5), pt(28.0, 14.5)], c.text);
+    ui.p.poly(&[pt(18.8, 16.0), pt(19.5, 11.7), pt(22.6, 14.5)], c.accent.alpha(0.7));
+    ui.p.poly(&[pt(33.2, 16.0), pt(32.5, 11.7), pt(29.4, 14.5)], c.accent.alpha(0.7));
+
+    // Rounded cat body + head behind the desk.
+    let head_y = oy + 14.0 + if paw != 0 { 0.7 } else { 0.0 };
+    ui.p.fill(rect(ox + 15.0, head_y, 22.0, 20.5), 9.5, c.text);
+
+    // Eyes & expression.
+    let eye_col = c.solid;
+    let ey = head_y - oy + 8.5;
+    if st.tap_sleep {
+        ui.p.line(pt(20.0, ey), pt(23.2, ey), 1.4, eye_col);
+        ui.p.line(pt(28.8, ey), pt(32.0, ey), 1.4, eye_col);
+    } else if excited {
+        ui.p.line(pt(20.0, ey + 1.0), pt(21.6, ey - 1.2), 1.4, eye_col);
+        ui.p.line(pt(21.6, ey - 1.2), pt(23.2, ey + 1.0), 1.4, eye_col);
+        ui.p.line(pt(28.8, ey + 1.0), pt(30.4, ey - 1.2), 1.4, eye_col);
+        ui.p.line(pt(30.4, ey - 1.2), pt(32.0, ey + 1.0), 1.4, eye_col);
+    } else {
+        ui.p.circle(ox + 21.6, oy + ey, 1.5, eye_col);
+        ui.p.circle(ox + 30.4, oy + ey, 1.5, eye_col);
+    }
+    // Tiny nose / mouth & whiskers.
+    ui.p.line(pt(24.8, ey + 2.6), pt(26.0, ey + 3.6), 1.0, eye_col);
+    ui.p.line(pt(26.0, ey + 3.6), pt(27.2, ey + 2.6), 1.0, eye_col);
+    ui.p.line(pt(14.5, ey + 2.2), pt(18.0, ey + 2.8), 0.9, c.dim);
+    ui.p.line(pt(34.0, ey + 2.8), pt(37.5, ey + 2.2), 0.9, c.dim);
+
+    // Paws: left on keyboard, right on mouse.
+    let (ly, ry) = match paw {
+        1 => (29.2, 23.0),
+        2 => (23.0, 29.2),
+        _ => (27.6, 27.6),
+    };
+    ui.p.fill(rect(ox + 12.2, oy + ly, 6.2, 5.2), 2.6, c.text);
+    ui.p.fill(rect(ox + 33.6, oy + ry, 6.2, 5.2), 2.6, c.text);
+
+    // Crisp tap spark burst when a paw hits down.
+    if paw == 1 {
+        ui.p.line(pt(8.0, 26.5), pt(5.5, 24.0), 1.3, c.accent);
+        ui.p.line(pt(10.8, 25.2), pt(10.0, 22.0), 1.3, c.accent);
+    } else if paw == 2 {
+        ui.p.line(pt(43.5, 26.5), pt(46.0, 24.0), 1.3, c.accent);
+        ui.p.line(pt(40.7, 25.2), pt(41.5, 22.0), 1.3, c.accent);
+    }
+}
+
+fn draw_tap_pulse(ui: &mut Ui, r: Rect, st: &State) {
+    let c = ui.c;
+    let boost = (st.tap_streak as f32 / 12.0).clamp(0.0, 1.0);
+    let heights = match st.tap_paw {
+        1 => [18.0, 14.0, 8.0 + 4.0 * boost, 6.0, 5.0],
+        2 => [5.0, 6.0, 8.0 + 4.0 * boost, 14.0, 18.0],
+        _ => [5.0, 7.0, 9.0, 7.0, 5.0],
+    };
+    let col = if st.tap_paw != 0 { c.accent } else { c.accent.alpha(0.55) };
+    for (i, h) in heights.iter().enumerate() {
+        let bx = r.x + 2.0 + i as f32 * 6.0;
+        let bh = if st.tap_paw != 0 { *h + (st.tap_seq.wrapping_add(i as u32) % 3) as f32 } else { *h };
+        ui.p.fill(rect(bx, r.cy() - bh / 2.0, 3.6, bh), 1.8, col);
+    }
+}
+
 fn pill(f: &mut Flow, st: &State) {
     let c = f.c;
     match st.pill() {
         Pill::Idle => {
-            f.gap(18.0);
-            f.add(8.0, |ui, r| ui.p.circle(r.cx(), r.cy(), 3.5, c.accent));
+            let show_greet = st.show_greeting();
+            match st.cfg.home.idle {
+                PillIdle::Greeting => {
+                    if show_greet {
+                        f.gap(18.0);
+                        f.add(8.0, |ui, r| ui.p.circle(r.cx(), r.cy(), 3.5, c.accent));
+                        f.gap(9.0);
+                        f.text(&greeting(st), 13.5, 600, c.text);
+                        f.gap(20.0);
+                    } else {
+                        f.gap(22.0);
+                        f.add(8.0, |ui, r| ui.p.circle(r.cx(), r.cy(), 3.5, c.accent));
+                        f.gap(22.0);
+                    }
+                }
+                PillIdle::Cat => {
+                    f.gap(12.0);
+                    f.add(52.0, |ui, r| draw_bongo_cat(ui, r, st));
+                    if show_greet {
+                        f.gap(8.0);
+                        f.text(&greeting(st), 13.5, 600, c.text);
+                        f.gap(18.0);
+                    } else {
+                        f.gap(12.0);
+                    }
+                }
+                PillIdle::Pulse => {
+                    f.gap(14.0);
+                    f.add(32.0, |ui, r| draw_tap_pulse(ui, r, st));
+                    if show_greet {
+                        f.gap(9.0);
+                        f.text(&greeting(st), 13.5, 600, c.text);
+                        f.gap(18.0);
+                    } else {
+                        f.gap(14.0);
+                    }
+                }
+                PillIdle::Pace => {
+                    let rad = if st.tap_paw != 0 { 5.0 } else { 3.5 };
+                    f.gap(16.0);
+                    f.add(10.0, |ui, r| ui.p.circle(r.cx(), r.cy(), rad, c.accent));
+                    if show_greet {
+                        f.gap(8.0);
+                        f.text(&greeting(st), 13.5, 600, c.text);
+                    }
+                    let now = std::time::Instant::now();
+                    let recent = st.tap_times.iter().filter(|t| now.saturating_duration_since(**t).as_secs_f32() <= 10.0).count();
+                    let kpm = (recent as f32 * 6.0).round() as u32;
+                    if kpm > 0 || !show_greet {
+                        f.gap(if show_greet { 10.0 } else { 8.0 });
+                        f.sized(&format!("{kpm}"), "888", 12.5, 600, c.accent);
+                        f.gap(3.0);
+                        f.text(tr("kpm"), 11.5, 400, c.dim);
+                    }
+                    f.gap(18.0);
+                }
+            }
+        }
+        Pill::Lang => {
+            f.gap(14.0);
+            f.icon(g::KEYBOARD, 15.0, c.accent);
             f.gap(9.0);
-            f.text(&greeting(st), 13.5, 600, c.text);
-            f.gap(20.0);
+            for l in &st.layouts {
+                let active = st.lang.as_ref().is_some_and(|cur| cur.hkl == l.hkl);
+                let code = &l.code;
+                f.add(30.0, |ui, r| {
+                    let chip = r.center(30.0, 24.0);
+                    ui.p.fill(chip, 8.0, if active { c.accent } else { c.track });
+                    ui.center(code, chip, 12.0, if active { 700 } else { 600 }, if active { c.on_accent } else { c.dim });
+                });
+                f.gap(5.0);
+            }
+            if let Some(cur) = &st.lang {
+                f.gap(4.0);
+                f.text(&cur.name, 13.0, 600, c.text);
+            }
+            f.gap(16.0);
         }
         Pill::Agents => {
             let list = st.busy_agents();

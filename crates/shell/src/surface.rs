@@ -490,8 +490,8 @@ impl Page {
                         holder.SetSize(Vector2 { X: r.w, Y: r.h })?;
                     }
                     if fresh {
-                        // It stands on the edge of the screen; the mark turns around its middle.
-                        let ground = if s.draw == Drawn::Mark { r.h / 2.0 } else { self.ground(cx, r.h) };
+                        // It stands on the edge of the screen; the mark and non-magnified sprites turn around their middle.
+                        let ground = if !s.magnify || s.draw == Drawn::Mark { r.h / 2.0 } else { self.ground(cx, r.h) };
                         l.visual.SetCenterPoint(Vector3 { X: r.w / 2.0, Y: ground, Z: 0.0 })?;
                     }
                     if fresh && s.magnify {
@@ -500,7 +500,7 @@ impl Page {
                             cx.lens.attach(&holder.cast()?, 92.0 * k, GROWTH)?;
                         }
                     }
-                    if self.held.as_deref() != Some(&s.key) {
+                    if fresh || self.held.as_deref() != Some(&s.key) {
                         glide(holder, r.x, r.y, cx.motion.follow().filter(|_| !fresh))?;
                     }
                     if fresh && !first {
@@ -534,6 +534,22 @@ impl Page {
             glide(&l.0, ((x - s.r.w / 2.0) * k).round(), (s.r.y * k).round(), None)?;
         }
         Ok(())
+    }
+    /// Put a held sprite under the pointer in both axes.
+    pub fn carry_xy(&self, key: &str, x: f32, y: f32, k: f32) -> Result<()> {
+        if let Some((l, s)) = self.sprites.get(key).and_then(|l| Some((l.pic.as_ref()?, &l.sprite))) {
+            glide(&l.0, ((x - s.r.w / 2.0) * k).round(), ((y - s.r.h / 2.0) * k).round(), None)?;
+        }
+        Ok(())
+    }
+    /// Bring a sprite above its siblings while it is being dragged.
+    pub fn raise_sprite(&self, key: &str) {
+        if let Some((holder, _)) = self.sprites.get(key).and_then(|l| l.pic.as_ref()) {
+            if let Ok(kids) = self.above.Children() {
+                let _ = kids.Remove(holder);
+                let _ = kids.InsertAtTop(holder);
+            }
+        }
     }
 
     /// The side of a picture that is towards the edge of the screen.
@@ -639,6 +655,24 @@ impl Page {
             (Place::Body(_), Some(b)) => r.offset(b.area.x, b.area.y - b.scroll),
             _ => r,
         })
+    }
+    /// The scrolled body area in page coordinates, if this page has one.
+    pub fn body_rect(&self) -> Option<Rect> {
+        self.body.as_ref().map(|b| b.area)
+    }
+    /// Visible draggable spots in the scrolled body, mapped to page coordinates.
+    pub fn body_spots(&self) -> Vec<(String, Rect)> {
+        let Some(b) = &self.body else { return vec![] };
+        b.out
+            .spots
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| {
+                let key = s.drag.clone()?;
+                let r = self.place(Place::Body(i))?;
+                self.in_view(r).then_some((key, r))
+            })
+            .collect()
     }
     /// Whether something in the scrolled part can be seen.
     pub fn in_view(&self, r: Rect) -> bool {

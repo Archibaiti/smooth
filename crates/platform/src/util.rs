@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 use windows::core::*;
 use windows::Win32::Foundation::*;
+use windows::Win32::Globalization::{GetLocaleInfoW, LOCALE_SISO639LANGNAME, LOCALE_SNATIVELANGNAME};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Registry::*;
@@ -234,12 +235,160 @@ pub fn cursor() -> (i32, i32) {
     }
     (p.x, p.y)
 }
+/// Caret position of the foreground text field if Windows exposes one; otherwise the mouse cursor.
+pub fn caret_or_cursor() -> (i32, i32) {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if !fg.is_invalid() {
+            let tid = GetWindowThreadProcessId(fg, None);
+            if tid != 0 {
+                let mut info = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+                if GetGUIThreadInfo(tid, &mut info).is_ok() && !info.hwndCaret.is_invalid() {
+                    let r = info.rcCaret;
+                    if r.right > r.left || r.bottom > r.top {
+                        let mut pt = POINT { x: r.left, y: r.bottom };
+                        if ClientToScreen(info.hwndCaret, &mut pt).as_bool() {
+                            let mut wr = RECT::default();
+                            if GetWindowRect(fg, &mut wr).is_ok()
+                                && pt.x >= wr.left - 8
+                                && pt.x <= wr.right + 8
+                                && pt.y >= wr.top - 8
+                                && pt.y <= wr.bottom + 8
+                            {
+                                return (pt.x, pt.y);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    cursor()
+}
 /// Whether a key was pressed since this was last asked, whoever has the keyboard.
 pub fn pressed(k: VIRTUAL_KEY) -> bool {
     unsafe { GetAsyncKeyState(k.0 as i32) != 0 }
 }
 pub fn monitor_at(x: i32, y: i32) -> isize {
     unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST).0 as isize }
+}
+
+/// An installed keyboard layout.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Layout {
+    pub hkl: isize,
+    pub code: String,
+    pub name: String,
+}
+
+#[link(name = "user32", kind = "raw-dylib")]
+extern "system" {
+    fn GetKeyboardLayoutList(count: i32, list: *mut isize) -> i32;
+    fn GetKeyboardLayout(thread_id: u32) -> isize;
+    fn ActivateKeyboardLayout(hkl: isize, flags: u32) -> isize;
+}
+
+fn layout_info(hkl: isize) -> Layout {
+    let lang_id = (hkl as usize & 0xFFFF) as u32;
+    let mut buf = [0u16; 64];
+    let code = unsafe {
+        let n = GetLocaleInfoW(lang_id, LOCALE_SISO639LANGNAME, Some(&mut buf));
+        if n > 0 { text(&buf[..n as usize]).to_uppercase() } else { format!("{lang_id:02X}") }
+    };
+    let name = unsafe {
+        let n = GetLocaleInfoW(lang_id, LOCALE_SNATIVELANGNAME, Some(&mut buf));
+        if n > 0 {
+            let s = text(&buf[..n as usize]);
+            let mut ch = s.chars();
+            match ch.next() {
+                Some(first) => first.to_uppercase().collect::<String>() + ch.as_str(),
+                None => code.clone(),
+            }
+        } else {
+            code.clone()
+        }
+    };
+    Layout { hkl, code, name }
+}
+
+/// All keyboard layouts installed for the current user, deduplicated.
+pub fn keyboard_layouts() -> Vec<Layout> {
+    unsafe {
+        let n = GetKeyboardLayoutList(0, std::ptr::null_mut());
+        if n <= 0 {
+            return vec![];
+        }
+        let mut list = vec![0isize; n as usize];
+        let got = GetKeyboardLayoutList(n, list.as_mut_ptr());
+        let mut out: Vec<Layout> = Vec::with_capacity(got.max(0) as usize);
+        for hkl in list.into_iter().take(got.max(0) as usize) {
+            let info = layout_info(hkl);
+            if !out.iter().any(|l| l.hkl == info.hkl) {
+                out.push(info);
+            }
+        }
+        out
+    }
+}
+
+/// Active keyboard layout of `window` (or the foreground window if `window == 0`).
+pub fn active_layout(window: isize) -> Option<(isize, Layout)> {
+    unsafe {
+        let mut h = if window != 0 { hwnd(window) } else { GetForegroundWindow() };
+        if h.is_invalid() {
+            return Some((0, layout_info(GetKeyboardLayout(0))));
+        }
+        let mut tid = GetWindowThreadProcessId(h, None);
+        let mut cls = [0u16; 64];
+        let len = GetClassNameW(h, &mut cls);
+        if len > 0 && String::from_utf16_lossy(&cls[..len as usize]) == "ApplicationFrameWindow" {
+            if let Ok(c) = FindWindowExW(Some(h), None, w!("Windows.UI.Core.CoreWindow"), None) {
+                let ctid = GetWindowThreadProcessId(c, None);
+                if ctid != 0 {
+                    tid = ctid;
+                    h = c;
+                }
+            }
+        }
+        Some((id(h), layout_info(GetKeyboardLayout(tid))))
+    }
+}
+
+/// Request that `window` (or the foreground window if `window == 0`) switch to `hkl`.
+pub fn switch_layout(window: isize, hkl: isize) {
+    unsafe {
+        let h = if window != 0 { hwnd(window) } else { GetForegroundWindow() };
+        if !h.is_invalid() {
+            let _ = PostMessageW(Some(h), WM_INPUTLANGCHANGEREQUEST, WPARAM(0), LPARAM(hkl));
+        }
+    }
+}
+
+pub fn layout_of(hkl: isize) -> Layout {
+    layout_info(hkl)
+}
+
+pub fn own_layout() -> Layout {
+    layout_info(unsafe { GetKeyboardLayout(0) })
+}
+
+pub fn set_own_layout(hkl: isize) {
+    // KLF_SETFORPROCESS (0x0100) keeps Smooth's own input windows in sync with the chosen layout.
+    unsafe {
+        let _ = ActivateKeyboardLayout(hkl, 0x0000_0100);
+    }
+}
+
+/// Configured Windows input-language toggle shortcut: `1` = Alt+Shift, `2` = Ctrl+Shift, `0` = none.
+pub fn layout_hotkey() -> u8 {
+    let val = reg_text(HKEY_CURRENT_USER, r"Keyboard Layout\Toggle", "Hotkey")
+        .or_else(|| reg_text(HKEY_CURRENT_USER, r"Keyboard Layout\Toggle", "Language Hotkey"));
+    match val.as_deref() {
+        Some("1") => 1,
+        Some("2") => 2,
+        Some("3") | Some("4") => 0,
+        _ => 1,
+    }
 }
 
 /// Open anything the shell can open: a path, a link, `ms-settings:` pages.

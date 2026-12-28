@@ -18,7 +18,12 @@ pub const STRIP: f32 = bar::PILL_H + MARGIN * 2.0 - 4.0;
 pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f32, f32))>) -> Vec<(Island, Rect)> {
     let order = &st.cfg.bar.order;
     let mid = order.iter().position(|i| *i == Island::Pill).unwrap_or(0);
-    let mut items: Vec<_> = order.iter().map(|i| Item { kind: *i, w: if *i == Island::Apps { 0.0 } else { bar::size(st, sh, *ctx, *i).0 } }).collect();
+    let host = bar::stats_host(st);
+    let mut items: Vec<_> = order
+        .iter()
+        .filter(|i| !i.is_stat() || host.is_none_or(|h| h == **i))
+        .map(|i| Item { kind: *i, w: if *i == Island::Apps { 0.0 } else { bar::size(st, sh, *ctx, *i).0 } })
+        .collect();
     // Keep the user's position in the order even when all favourite apps are closed.
     items.retain(|i| i.kind != Island::Tray || i.w > 0.0);
     // The apps take what the others leave.
@@ -247,6 +252,20 @@ mod tests {
             assert!(r.x >= MARGIN && r.right() <= ctx.w - MARGIN && r.y >= MARGIN && r.bottom() < 720.0);
             let r = at(&st, ctx, x, 767.0, (200.0, 300.0));
             assert!(r.x >= MARGIN && r.right() <= ctx.w - MARGIN && r.bottom() <= ctx.h);
+        }
+    }
+    #[test]
+    fn clips_stay_on_secondary_monitors() {
+        for (w, h) in [(1080.0, 1920.0), (1920.0, 1080.0)] {
+            let (ctx, st) = screen(w, h);
+            let size = crate::views::clips::size(ctx);
+            for (x, y) in [(0.0, 0.0), (w / 2.0, h / 2.0), (w - 1.0, h - 1.0)] {
+                let r = at(&st, ctx, x, y, size);
+                assert!(
+                    r.x >= MARGIN && r.right() <= w - MARGIN && r.y >= MARGIN && r.bottom() <= h - MARGIN,
+                    "clips rect {r:?} out of bounds on {w}x{h} from ({x}, {y})"
+                );
+            }
         }
     }
 }

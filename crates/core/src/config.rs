@@ -26,6 +26,10 @@ choice!(
     Hide { Never, Covered, Always }
 );
 choice!(
+    /// When the full edge behind the islands is filled with glass.
+    Dock { Off, Maximized, Always }
+);
+choice!(
     /// Which limit of an account stands for all of them.
     Number { Fullest, Session, Week }
 );
@@ -46,8 +50,36 @@ choice!(
     Seat { Bar, Panel, Hidden }
 );
 choice!(
-    /// What the disk island tells: the space that is left, or how busy the drive is.
-    DiskShows { Free, Activity }
+    /// What the disk island tells: the space that is left, how busy the drive is, or read/write speed.
+    DiskShows { Free, Activity, Speed }
+);
+choice!(
+    /// What the memory island tells next to the percentage.
+    MemShows { Used, Free, UsedTotal, Commit }
+);
+choice!(
+    /// Where the clipboard popup opens.
+    ClipsAt { Bar, Cursor }
+);
+choice!(
+    /// Size of monitoring capsules on the bar.
+    StatsSize { Compact, Normal, Wide }
+);
+choice!(
+    /// How monitoring data is visualised on the bar.
+    StatsStyle { Minimal, Bars, Graphs }
+);
+choice!(
+    /// How much detail monitoring capsules show.
+    StatsDetail { Less, Normal, More }
+);
+choice!(
+    /// What the pill displays while nothing urgent is happening.
+    PillIdle { Greeting, Cat, Pulse, Pace }
+);
+choice!(
+    /// When the idle pill shows the greeting text.
+    Greet { Always, Startup, Off }
 );
 choice!(Glass { Live, Wallpaper, Solid });
 choice!(Theme { Dark, Light, Auto });
@@ -97,6 +129,7 @@ pub enum Island {
     Apps,
     Memory,
     Cpu,
+    Gpu,
     Disk,
     Network,
     Ai,
@@ -114,6 +147,7 @@ impl Island {
         Island::Apps,
         Island::Memory,
         Island::Cpu,
+        Island::Gpu,
         Island::Disk,
         Island::Network,
         Island::Ai,
@@ -127,6 +161,10 @@ impl Island {
     pub fn fixed(self) -> bool {
         matches!(self, Island::Pill | Island::Apps | Island::Status)
     }
+    /// Hardware monitoring islands that can be merged into one capsule.
+    pub fn is_stat(self) -> bool {
+        matches!(self, Island::Cpu | Island::Gpu | Island::Memory | Island::Disk | Island::Network)
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -135,6 +173,8 @@ pub struct Config {
     pub general: General,
     pub look: Look,
     pub bar: Bar,
+    pub stats: StatsCfg,
+    pub quick: QuickCfg,
     pub home: Home,
     pub weather: WeatherCfg,
     pub search: SearchCfg,
@@ -157,6 +197,7 @@ pub struct General {
     pub media_keys: bool,
     /// Win+V opens our list of copied things.
     pub clips_key: bool,
+    pub clips_at: ClipsAt,
     pub clock: Clock,
     pub week_starts_monday: bool,
     pub welcomed: bool,
@@ -180,6 +221,13 @@ pub struct Look {
     pub album_colour: bool,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StartFolder {
+    pub name: String,
+    pub apps: Vec<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Bar {
@@ -191,6 +239,7 @@ pub struct Bar {
     /// Open panels beside the bar without moving its islands.
     pub floating_panels: bool,
     pub hide: Hide,
+    pub dock: Dock,
     /// Only while the bar never hides.
     pub reserve_space: bool,
     /// App icon size in device-independent pixels.
@@ -204,8 +253,14 @@ pub struct Bar {
     pub hidden_apps: Vec<String>,
     pub icons: BTreeMap<String, String>,
     pub start_pins: Option<Vec<String>>,
+    /// Folders created by grouping pinned apps in Start (`"folder:<id>"` in `start_pins`).
+    pub start_folders: BTreeMap<String, StartFolder>,
     /// Persistent notification icon identities, in the order they were pinned.
     pub tray_pins: Vec<String>,
+    /// Persistent display order of notification icons in the tray drawer and Quick settings.
+    pub tray_order: Vec<String>,
+    /// Show a Windows-style chevron button on the bar to open all tray icons.
+    pub tray_drawer: bool,
 }
 
 impl Bar {
@@ -220,6 +275,200 @@ impl Bar {
             }
         }
     }
+    pub fn pin_tray_at(&mut self, key: &str, index: usize) {
+        self.tray_pins.retain(|k| k != key);
+        let at = index.min(self.tray_pins.len());
+        self.tray_pins.insert(at, key.to_owned());
+        if !self.order.contains(&Island::Tray) {
+            let at = self.order.iter().position(|i| *i == Island::Status).unwrap_or(0);
+            self.order.insert(at, Island::Tray);
+        }
+    }
+    pub fn unpin_tray(&mut self, key: &str) {
+        self.tray_pins.retain(|k| k != key);
+    }
+    pub fn move_tray_order(&mut self, visible: &[String], key: &str, target: &str) {
+        if key == target {
+            return;
+        }
+        for k in visible {
+            if !self.tray_order.iter().any(|x| x == k) {
+                self.tray_order.push(k.clone());
+            }
+        }
+        if let (Some(a), Some(b)) = (self.tray_order.iter().position(|k| k == key), self.tray_order.iter().position(|k| k == target)) {
+            crate::layout::move_item(&mut self.tray_order, a, b);
+        }
+    }
+
+    pub const FOLDER_PREFIX: &'static str = "folder:";
+    pub fn folder_id(entry: &str) -> Option<&str> {
+        entry.strip_prefix(Self::FOLDER_PREFIX)
+    }
+    pub fn folder_token(fid: &str) -> String {
+        format!("{}{fid}", Self::FOLDER_PREFIX)
+    }
+    pub fn folder_of_app(&self, app_id: &str) -> Option<String> {
+        let pins = self.start_pins.as_deref()?;
+        for entry in pins {
+            if let Some(fid) = Self::folder_id(entry) {
+                if self.start_folders.get(fid).is_some_and(|f| f.apps.iter().any(|a| a == app_id)) {
+                    return Some(fid.to_string());
+                }
+            }
+        }
+        None
+    }
+    pub fn has_start_pin(&self, fallback: &[String], app_id: &str) -> bool {
+        let pins = self.start_pins.as_deref().unwrap_or(fallback);
+        pins.iter().any(|entry| {
+            entry == app_id
+                || Self::folder_id(entry).is_some_and(|fid| self.start_folders.get(fid).is_some_and(|f| f.apps.iter().any(|a| a == app_id)))
+        })
+    }
+    pub fn ensure_start_pins(&mut self, fallback: &[String]) -> &mut Vec<String> {
+        self.start_pins.get_or_insert_with(|| fallback.to_vec())
+    }
+    pub fn pin_to_start(&mut self, fallback: &[String], id: &str) {
+        if self.has_start_pin(fallback, id) {
+            return;
+        }
+        self.ensure_start_pins(fallback).push(id.to_owned());
+    }
+    pub fn unpin_from_start(&mut self, fallback: &[String], id: &str) {
+        self.ensure_start_pins(fallback).retain(|p| p != id);
+        for f in self.start_folders.values_mut() {
+            f.apps.retain(|a| a != id);
+        }
+        self.cleanup_start_folders();
+    }
+    pub fn move_start_entry(&mut self, fallback: &[String], key: &str, target: &str, after: bool) {
+        let pins = self.ensure_start_pins(fallback);
+        move_relative(pins, key, target, after);
+    }
+    pub fn group_start_apps(&mut self, fallback: &[String], dragged: &str, onto: &str, default_name: &str) -> Option<String> {
+        if dragged == onto || Self::folder_id(dragged).is_some() {
+            return None;
+        }
+        self.ensure_start_pins(fallback);
+        if let Some(fid) = Self::folder_id(onto) {
+            let fid = fid.to_string();
+            if !self.start_folders.contains_key(&fid) {
+                return None;
+            }
+            if let Some(pins) = &mut self.start_pins {
+                pins.retain(|p| p != dragged);
+            }
+            if let Some(folder) = self.start_folders.get_mut(&fid) {
+                if !folder.apps.iter().any(|a| a == dragged) {
+                    folder.apps.push(dragged.to_owned());
+                }
+            }
+            return Some(fid);
+        }
+        let pins = self.start_pins.as_mut()?;
+        let onto_pos = pins.iter().position(|p| p == onto)?;
+        let fid = (1u32..).map(|n| n.to_string()).find(|id| !self.start_folders.contains_key(id))?;
+        let token = Self::folder_token(&fid);
+        pins[onto_pos] = token;
+        pins.retain(|p| p != dragged);
+        self.start_folders.insert(fid.clone(), StartFolder { name: default_name.to_owned(), apps: vec![onto.to_owned(), dragged.to_owned()] });
+        Some(fid)
+    }
+    pub fn move_in_folder(&mut self, fid: &str, app: &str, target: &str, after: bool) {
+        if let Some(folder) = self.start_folders.get_mut(fid) {
+            move_relative(&mut folder.apps, app, target, after);
+        }
+    }
+    /// Moves `app` out of `fid` right after the folder token. Returns `true` if `fid` still exists.
+    pub fn remove_from_folder(&mut self, fallback: &[String], fid: &str, app: &str) -> bool {
+        self.ensure_start_pins(fallback);
+        let Some(folder) = self.start_folders.get_mut(fid) else { return false };
+        let had = folder.apps.iter().any(|a| a == app);
+        folder.apps.retain(|a| a != app);
+        if had {
+            let token = Self::folder_token(fid);
+            if let Some(pins) = &mut self.start_pins {
+                if !pins.iter().any(|p| p == app) {
+                    let at = pins.iter().position(|p| p == &token).map_or(pins.len(), |i| i + 1);
+                    pins.insert(at, app.to_owned());
+                }
+            }
+        }
+        self.cleanup_start_folders();
+        self.start_folders.contains_key(fid)
+    }
+    pub fn rename_folder(&mut self, fid: &str, name: String) {
+        if let Some(folder) = self.start_folders.get_mut(fid) {
+            folder.name = name;
+        }
+    }
+    pub fn ungroup_folder(&mut self, fallback: &[String], fid: &str) {
+        self.ensure_start_pins(fallback);
+        let Some(folder) = self.start_folders.remove(fid) else { return };
+        let token = Self::folder_token(fid);
+        if let Some(pins) = &mut self.start_pins {
+            if let Some(pos) = pins.iter().position(|p| p == &token) {
+                pins.remove(pos);
+                let mut at = pos;
+                for app in folder.apps {
+                    if !pins.iter().any(|p| p == &app) {
+                        pins.insert(at, app);
+                        at += 1;
+                    }
+                }
+            }
+        }
+    }
+    fn cleanup_start_folders(&mut self) {
+        let Some(pins) = self.start_pins.take() else {
+            self.start_folders.clear();
+            return;
+        };
+        let mut out: Vec<String> = Vec::with_capacity(pins.len());
+        let mut keep = std::collections::HashSet::new();
+        for entry in pins {
+            if let Some(fid) = Self::folder_id(&entry) {
+                let len = self.start_folders.get(fid).map_or(0, |f| f.apps.len());
+                match len {
+                    0 => {}
+                    1 => {
+                        if let Some(app) = self.start_folders.remove(fid).and_then(|mut f| f.apps.pop()) {
+                            if !out.contains(&app) {
+                                out.push(app);
+                            }
+                        }
+                    }
+                    _ => {
+                        if keep.insert(fid.to_string()) {
+                            out.push(entry);
+                        }
+                    }
+                }
+            } else if !out.contains(&entry) {
+                out.push(entry);
+            }
+        }
+        self.start_folders.retain(|k, _| keep.contains(k));
+        self.start_pins = Some(out);
+    }
+}
+
+fn move_relative(v: &mut Vec<String>, key: &str, target: &str, after: bool) {
+    if key == target {
+        return;
+    }
+    let Some(from) = v.iter().position(|x| x == key) else { return };
+    if !v.iter().any(|x| x == target) {
+        return;
+    }
+    let item = v.remove(from);
+    if let Some(t) = v.iter().position(|x| x == target) {
+        let at = if after { t + 1 } else { t };
+        v.insert(at, item);
+    } else {
+        v.insert(from, item);
+    }
 }
 
 impl Bar {
@@ -229,7 +478,50 @@ impl Bar {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
+pub struct StatsCfg {
+    /// Combine enabled monitoring islands into one capsule.
+    pub combined: bool,
+    pub size: StatsSize,
+    pub style: StatsStyle,
+    pub detail: StatsDetail,
+    pub gpu_load: bool,
+    pub gpu_temp: bool,
+    pub gpu_vram: bool,
+    pub gpu_power: bool,
+    pub gpu_clock: bool,
+    pub cpu_freq: bool,
+    pub cpu_procs: bool,
+    pub cpu_uptime: bool,
+    pub mem_shows: MemShows,
+    pub net_up: bool,
+    pub net_totals: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QuickCfg {
+    pub wifi: bool,
+    pub bluetooth: bool,
+    pub sound: bool,
+    pub power: bool,
+    pub brightness: bool,
+    pub volume: bool,
+    pub quiet: bool,
+    pub focus: bool,
+    pub theme: bool,
+    pub screenshot: bool,
+    pub picker: bool,
+    pub night_light: bool,
+    pub cast: bool,
+    pub accessibility: bool,
+    pub tray: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Home {
+    pub idle: PillIdle,
+    pub greet: Greet,
     pub media: bool,
     pub timer: bool,
     pub stash: bool,
@@ -313,6 +605,7 @@ impl Default for General {
             alt_tab: true,
             media_keys: true,
             clips_key: true,
+            clips_at: ClipsAt::Bar,
             clock: Clock::Auto,
             week_starts_monday: true,
             welcomed: false,
@@ -345,6 +638,7 @@ impl Default for Bar {
             apps_on: AppsOn::Everywhere,
             floating_panels: false,
             hide: Hide::Never,
+            dock: Dock::Off,
             reserve_space: true,
             icon_size: 26.0,
             magnify: true,
@@ -355,13 +649,58 @@ impl Default for Bar {
             hidden_apps: vec![],
             icons: BTreeMap::new(),
             start_pins: None,
+            start_folders: BTreeMap::new(),
             tray_pins: vec![],
+            tray_order: vec![],
+            tray_drawer: false,
+        }
+    }
+}
+impl Default for StatsCfg {
+    fn default() -> Self {
+        Self {
+            combined: false,
+            size: StatsSize::Normal,
+            style: StatsStyle::Graphs,
+            detail: StatsDetail::Normal,
+            gpu_load: true,
+            gpu_temp: true,
+            gpu_vram: true,
+            gpu_power: false,
+            gpu_clock: false,
+            cpu_freq: false,
+            cpu_procs: false,
+            cpu_uptime: false,
+            mem_shows: MemShows::Used,
+            net_up: true,
+            net_totals: false,
+        }
+    }
+}
+impl Default for QuickCfg {
+    fn default() -> Self {
+        Self {
+            wifi: true,
+            bluetooth: true,
+            sound: true,
+            power: true,
+            brightness: true,
+            volume: true,
+            quiet: true,
+            focus: true,
+            theme: true,
+            screenshot: true,
+            picker: true,
+            night_light: true,
+            cast: true,
+            accessibility: true,
+            tray: true,
         }
     }
 }
 impl Default for Home {
     fn default() -> Self {
-        Self { media: true, timer: true, stash: true, todo: true, notifications: true, calendar: true, focus_minutes: 25 }
+        Self { idle: PillIdle::Greeting, greet: Greet::Always, media: true, timer: true, stash: true, todo: true, notifications: true, calendar: true, focus_minutes: 25 }
     }
 }
 impl Default for WeatherCfg {
@@ -428,6 +767,8 @@ impl Config {
             general: section(&t, "general"),
             look: section(&t, "look"),
             bar: section(&t, "bar"),
+            stats: section(&t, "stats"),
+            quick: section(&t, "quick"),
             home: section(&t, "home"),
             weather: section(&t, "weather"),
             search: section(&t, "search"),
@@ -462,6 +803,7 @@ impl Config {
         }
         self.alerts.seconds = self.alerts.seconds.clamp(2, 60);
         self.home.focus_minutes = self.home.focus_minutes.clamp(1, 240);
+        self.bar.cleanup_start_folders();
     }
     pub fn load(path: &Path) -> Config {
         let Some(t) = crate::store::read(path) else { return Config::default() };
@@ -519,6 +861,72 @@ mod tests {
         c.bar.toggle_tray_pin("app:chat:1");
         assert_eq!(c.bar.order.last(), Some(&Island::Tray));
         assert_eq!(c.bar.order.iter().filter(|i| **i == Island::Tray).count(), 1);
+    }
+    #[test]
+    fn tray_drag_helpers_preserve_offline_order_and_pin_positions() {
+        let mut c = Config::parse("[bar]\norder = [\"status\", \"pill\", \"apps\"]");
+        c.bar.tray_order = vec!["offline".into(), "a".into(), "b".into()];
+        let visible = vec!["a".into(), "b".into(), "c".into()];
+        c.bar.move_tray_order(&visible, "c", "a");
+        assert_eq!(c.bar.tray_order, ["offline", "c", "a", "b"]);
+        c.bar.move_tray_order(&visible, "a", "a");
+        assert_eq!(c.bar.tray_order, ["offline", "c", "a", "b"]);
+        c.bar.pin_tray_at("b", 0);
+        c.bar.pin_tray_at("a", 0);
+        c.bar.pin_tray_at("c", 1);
+        assert_eq!(c.bar.tray_pins, ["a", "c", "b"]);
+        c.bar.pin_tray_at("b", 0);
+        assert_eq!(c.bar.tray_pins, ["b", "a", "c"]);
+        assert!(c.bar.order.windows(2).any(|pair| pair == [Island::Tray, Island::Status]));
+        assert_eq!(Config::parse(&toml::to_string_pretty(&c).unwrap()), c);
+        c.bar.unpin_tray("a");
+        assert_eq!(c.bar.tray_pins, ["b", "c"]);
+    }
+    #[test]
+    fn start_folders_group_reorder_rename_remove_and_round_trip() {
+        let fallback = vec!["a".into(), "b".into(), "c".into(), "d".into()];
+        let mut c = Config::default();
+        c.bar.move_start_entry(&fallback, "d", "a", false);
+        assert_eq!(c.bar.start_pins.as_deref().unwrap(), ["d", "a", "b", "c"]);
+        c.bar.move_start_entry(&fallback, "d", "b", true);
+        assert_eq!(c.bar.start_pins.as_deref().unwrap(), ["a", "b", "d", "c"]);
+
+        let fid = c.bar.group_start_apps(&fallback, "b", "a", "Work").unwrap();
+        assert_eq!(fid, "1");
+        assert_eq!(c.bar.start_pins.as_deref().unwrap(), ["folder:1", "d", "c"]);
+        assert_eq!(c.bar.start_folders["1"].apps, ["a", "b"]);
+        assert!(c.bar.has_start_pin(&fallback, "a"));
+        assert_eq!(c.bar.folder_of_app("b").as_deref(), Some("1"));
+
+        c.bar.group_start_apps(&fallback, "c", "folder:1", "Work");
+        assert_eq!(c.bar.start_folders["1"].apps, ["a", "b", "c"]);
+        assert_eq!(c.bar.start_pins.as_deref().unwrap(), ["folder:1", "d"]);
+
+        c.bar.move_in_folder("1", "c", "a", false);
+        assert_eq!(c.bar.start_folders["1"].apps, ["c", "a", "b"]);
+        c.bar.rename_folder("1", "Tools".into());
+        assert_eq!(c.bar.start_folders["1"].name, "Tools");
+
+        assert_eq!(Config::parse(&toml::to_string_pretty(&c).unwrap()), c);
+
+        // Removing down to 2 keeps the folder; down to 1 unwraps it.
+        assert!(c.bar.remove_from_folder(&fallback, "1", "c"));
+        assert_eq!(c.bar.start_pins.as_deref().unwrap(), ["folder:1", "c", "d"]);
+        assert!(!c.bar.remove_from_folder(&fallback, "1", "a"));
+        assert!(c.bar.start_folders.is_empty());
+        assert_eq!(c.bar.start_pins.as_deref().unwrap(), ["b", "a", "c", "d"]);
+
+        // Re-group, ungroup in place, and unpin from inside a folder.
+        let fid2 = c.bar.group_start_apps(&fallback, "c", "b", "Dev").unwrap();
+        c.bar.ungroup_folder(&fallback, &fid2);
+        assert!(c.bar.start_folders.is_empty());
+        assert_eq!(c.bar.start_pins.as_deref().unwrap(), ["b", "c", "a", "d"]);
+
+        let fid3 = c.bar.group_start_apps(&fallback, "c", "b", "Dev").unwrap();
+        assert_eq!(c.bar.folder_of_app("b").as_deref(), Some(fid3.as_str()));
+        c.bar.unpin_from_start(&fallback, "b");
+        assert!(c.bar.start_folders.is_empty());
+        assert_eq!(c.bar.start_pins.as_deref().unwrap(), ["c", "a", "d"]);
     }
     #[test]
     fn languages_round_trip() {

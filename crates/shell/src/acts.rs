@@ -80,12 +80,56 @@ impl App {
                 self.set(|c| c.bar.pins = Some(v));
             }
             Act::StartPin(id, on) => {
-                let mut v = crate::views::start::pinned(&self.st);
-                v.retain(|p| *p != id);
-                if on {
-                    v.push(id);
+                let fallback = self.st.pins().to_vec();
+                self.set(|c| {
+                    if on {
+                        c.bar.pin_to_start(&fallback, &id);
+                    } else {
+                        c.bar.unpin_from_start(&fallback, &id);
+                    }
+                });
+                if let Some(fid) = &self.st.start_folder {
+                    if !self.st.cfg.bar.start_folders.contains_key(fid) {
+                        self.st.start_folder = None;
+                    }
                 }
-                self.set(|c| c.bar.start_pins = Some(v));
+            }
+            Act::StartFolder(fid) => {
+                if self.st.field == Some(Field::FolderName) {
+                    self.commit_field();
+                    self.set_field(Some(Field::Search));
+                }
+                if let Some(name) = fid.as_ref().and_then(|id| self.st.cfg.bar.start_folders.get(id)).map(|f| f.name.clone()) {
+                    self.st.drafts.insert(Field::FolderName, TextBox::new(&name));
+                }
+                self.st.start_folder = fid;
+                self.dirty |= topic::VIEW | topic::EDIT;
+            }
+            Act::StartFolderRename(fid) => {
+                let name = self.st.cfg.bar.start_folders.get(&fid).map_or_else(|| tr("Folder").to_string(), |f| f.name.clone());
+                let mut tb = TextBox::new(&name);
+                tb.select_all();
+                self.st.drafts.insert(Field::FolderName, tb);
+                self.st.start_folder = Some(fid);
+                self.set_field(Some(Field::FolderName));
+                self.dirty |= topic::VIEW | topic::EDIT;
+            }
+            Act::StartFolderUngroup(fid) => {
+                let fallback = self.st.pins().to_vec();
+                self.set(|c| c.bar.ungroup_folder(&fallback, &fid));
+                if self.st.start_folder.as_deref() == Some(fid.as_str()) {
+                    self.st.start_folder = None;
+                }
+                self.dirty |= topic::VIEW;
+            }
+            Act::StartFolderRemove(fid, id) => {
+                let fallback = self.st.pins().to_vec();
+                let mut keep = false;
+                self.set(|c| keep = c.bar.remove_from_folder(&fallback, &fid, &id));
+                if !keep && self.st.start_folder.as_deref() == Some(fid.as_str()) {
+                    self.st.start_folder = None;
+                }
+                self.dirty |= topic::VIEW;
             }
             Act::Uninstall(id) => {
                 self.expect();
@@ -340,6 +384,11 @@ impl App {
                 self.tray_icon(i, at, if again { tray::Click::Double } else { tray::Click::Left });
             }
             Act::TrayMenu(i) => self.tray_icon(i, at, tray::Click::Right),
+            Act::TrayEdit => {
+                self.st.tray_edit ^= true;
+                self.dirty |= topic::TRAY | topic::VIEW;
+            }
+            Act::NextLang => self.switch_lang(false),
 
             Act::Wallpaper(p) => util::thread("set wallpaper", move || {
                 wallpaper::set(&p);
@@ -608,6 +657,10 @@ impl App {
                 }
             }
             Field::Name | Field::Font | Field::Github => self.set_field(None),
+            Field::FolderName => {
+                self.commit_field();
+                self.set_field(Some(Field::Search));
+            }
         }
     }
     /// Fields that hold a setting take effect when they are left.
@@ -621,6 +674,11 @@ impl App {
                 // A pasted address of the profile is fine too.
                 let name = t.trim_end_matches('/').rsplit(['/', '@']).next().unwrap_or("").to_string();
                 self.set(|c| c.feeds.github = name)
+            }
+            Field::FolderName => {
+                if let Some(fid) = self.st.start_folder.clone() {
+                    self.set(|c| c.bar.rename_folder(&fid, t));
+                }
             }
             _ => {}
         }

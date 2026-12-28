@@ -61,6 +61,7 @@ pub enum Quick {
 pub enum Menu {
     App(String),
     StartApp(String),
+    StartFolder(String),
     /// Asks first: many uninstallers do not.
     Uninstall(String),
     File(String),
@@ -78,17 +79,23 @@ pub enum Page {
     General,
     Look,
     Bar,
-    Home,
-    Search,
-    Alerts,
+    Stats,
+    Panels,
     Keys,
-    Ai,
-    Feeds,
-    Privacy,
+    Integrations,
     About,
 }
 impl Page {
-    pub const ALL: [Page; 11] = [Page::General, Page::Look, Page::Bar, Page::Home, Page::Search, Page::Alerts, Page::Keys, Page::Ai, Page::Feeds, Page::Privacy, Page::About];
+    pub const ALL: [Page; 8] = [
+        Page::General,
+        Page::Look,
+        Page::Bar,
+        Page::Stats,
+        Page::Panels,
+        Page::Keys,
+        Page::Integrations,
+        Page::About,
+    ];
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -116,6 +123,8 @@ pub enum Field {
     Filter,
     /// The search in what was copied.
     Clips,
+    /// Inline rename of an open Start folder.
+    FolderName,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -163,6 +172,10 @@ pub enum Act {
     Pin(String),
     Unpin(String),
     StartPin(String, bool),
+    StartFolder(Option<String>),
+    StartFolderRename(String),
+    StartFolderUngroup(String),
+    StartFolderRemove(String, String),
     Uninstall(String),
     HideApp(String),
     ChooseIcon(String),
@@ -217,6 +230,8 @@ pub enum Act {
     Plan(u128),
     Tray(usize),
     TrayMenu(usize),
+    TrayEdit,
+    NextLang,
     Wallpaper(String),
     ScreenDay(i64),
     Url(String),
@@ -335,6 +350,7 @@ pub enum Pill {
     /// Agents that wait or work, when there is nothing else to tell.
     Agents,
     Volume,
+    Lang,
     Toast,
     Shot,
     Code,
@@ -343,6 +359,18 @@ pub enum Pill {
     /// When it starts, and its title.
     Next(i64, String),
     Idle,
+}
+
+/// Active drag state for pinned items and folders inside Start.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StartDrag {
+    pub key: String,
+    pub from_folder: Option<String>,
+    pub target: Option<String>,
+    pub after: bool,
+    pub group: bool,
+    pub outside_folder: bool,
+    pub pos: (f32, f32),
 }
 
 pub struct State {
@@ -385,18 +413,33 @@ pub struct State {
 
     pub stats: os::stats::Stats,
     pub cpu: VecDeque<f32>,
+    pub gpu: VecDeque<f32>,
     pub traffic: VecDeque<(f32, f32)>,
     pub top: Vec<os::stats::Process>,
 
     pub notes: Vec<os::notify::Note>,
     pub notes_denied: bool,
     pub toast: Option<Toast>,
+    /// When the startup greeting on the idle pill hides.
+    pub greet_until: Option<Instant>,
     /// The threads of T3 Code, once they are known.
     pub agents: Option<Vec<Agent>>,
     pub code: Option<Code>,
     pub shot: Option<Shot>,
     pub volume_until: Option<Instant>,
+    pub layouts: Vec<os::util::Layout>,
+    pub lang: Option<os::util::Layout>,
+    pub lang_win: isize,
+    pub lang_until: Option<Instant>,
+    pub tap_paw: u8,
+    pub tap_seq: u32,
+    pub tap_streak: u8,
+    pub tap_sleep: bool,
+    pub tap_times: VecDeque<Instant>,
     pub tray: Vec<os::tray::Icon>,
+    pub tray_edit: bool,
+    pub start_folder: Option<String>,
+    pub start_drag: Option<StartDrag>,
 
     pub weather: Option<Weather>,
     pub towns: Vec<Town>,
@@ -440,6 +483,8 @@ impl State {
     pub fn new(cfg: Config, look: os::util::SystemLook) -> State {
         let accent = smooth_core::color::rgb(0x7aa2f7);
         let now = os::util::local_now();
+        let layouts = os::util::keyboard_layouts();
+        let (lang_win, lang) = os::util::active_layout(0).map_or((0, layouts.first().cloned()), |(w, l)| (w, Some(l)));
         State {
             pal: Palette::new(true, accent, cfg.look.tint),
             cfg,
@@ -474,15 +519,29 @@ impl State {
             in_use: Default::default(),
             stats: Default::default(),
             cpu: Default::default(),
+            gpu: Default::default(),
             traffic: Default::default(),
             top: vec![],
             notes: vec![],
             notes_denied: false,
             toast: None,
+            greet_until: Some(Instant::now() + Duration::from_secs(120)),
             code: None,
             shot: None,
             volume_until: None,
+            layouts,
+            lang,
+            lang_win,
+            lang_until: None,
+            tap_paw: 0,
+            tap_seq: 0,
+            tap_streak: 0,
+            tap_sleep: true,
+            tap_times: VecDeque::new(),
             tray: vec![],
+            tray_edit: false,
+            start_folder: None,
+            start_drag: None,
             weather: None,
             towns: vec![],
             events: vec![],
@@ -591,12 +650,22 @@ impl State {
             own
         }
     }
+    pub fn show_greeting(&self) -> bool {
+        use smooth_core::config::Greet;
+        match self.cfg.home.greet {
+            Greet::Always => true,
+            Greet::Startup => self.greet_until.is_some_and(|t| t > Instant::now()),
+            Greet::Off => false,
+        }
+    }
     pub fn pill(&self) -> Pill {
         let now = Instant::now();
         let toast = self.toast.as_ref().map(|t| t.until).filter(|t| *t > now);
         let shot = self.shot.map(|s| s.until).filter(|t| *t > now);
         if self.volume_until.is_some_and(|t| t > now) {
             Pill::Volume
+        } else if self.lang_until.is_some_and(|t| t > now) {
+            Pill::Lang
         } else if shot.is_some() && shot > toast {
             // Of these two whichever came last.
             Pill::Shot
@@ -658,6 +727,21 @@ impl State {
     }
     pub fn unread(&self) -> usize {
         self.notes.len()
+    }
+    /// Available tray icon indices sorted by the user's saved `bar.tray_order`.
+    pub fn ordered_tray(&self) -> Vec<usize> {
+        let mut avail: Vec<usize> = self.tray.iter().enumerate().filter(|(_, i)| i.available()).map(|(i, _)| i).collect();
+        if self.cfg.bar.tray_order.is_empty() {
+            return avail;
+        }
+        let mut out = Vec::with_capacity(avail.len());
+        for key in &self.cfg.bar.tray_order {
+            if let Some(pos) = avail.iter().position(|&i| self.tray[i].pin_key == *key) {
+                out.push(avail.remove(pos));
+            }
+        }
+        out.extend(avail);
+        out
     }
 }
 
