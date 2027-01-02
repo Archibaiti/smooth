@@ -661,10 +661,21 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                 });
             }
             if let Some(l) = st.keyboard.layout() {
+                let switching = st.keyboard_until.is_some_and(|t| t > std::time::Instant::now());
                 chunk(f, tr("Keyboard language"), l.name.clone(), Some(l.name.clone()), Act::Open(What::Menu(Menu::Keyboard)), &mut |f| {
                     // As wide as the widest of them, so that the clock stays where it is.
                     let widest = st.keyboard.layouts.iter().map(|l| l.short.as_str()).max_by(|a, b| f.wide(a, 12.5, 600).total_cmp(&f.wide(b, 12.5, 600)));
-                    f.sized(st.keyboard.sign.unwrap_or(&l.short), widest.unwrap_or(""), 12.5, 600, c.dim);
+                    let code = st.keyboard.sign.unwrap_or(&l.short);
+                    let w = (f.wide(widest.unwrap_or(code), 12.5, 600) + 10.0).ceil().max(26.0);
+                    let col = if switching { c.accent } else { c.dim };
+                    let down = f.down;
+                    f.add(w, |ui, r| {
+                        if switching {
+                            let chip = if down { r.center(r.w.min(w), 22.0) } else { r.center(w, 22.0) };
+                            ui.p.fill(chip, 7.0, c.accent.alpha(0.22));
+                        }
+                        ui.center(code, r, 12.5, 600, col);
+                    });
                 });
             }
             let rings = if st.cfg.status.devices { rings(&st.net.devices) } else { vec![] };
@@ -1506,7 +1517,35 @@ fn says(f: &mut Flow, st: &State, ctx: Ctx, what: Pill, wide: f32) {
         }
         Pill::Keyboard => {
             let Some(l) = st.keyboard.layout() else { return };
-            hint(f, g::KEYBOARD, &l.name, "", wide);
+            let chips: Vec<(&str, f32, bool)> = st
+                .keyboard
+                .layouts
+                .iter()
+                .map(|item| {
+                    let active = item.id == st.keyboard.id;
+                    let code = if active { st.keyboard.sign.unwrap_or(&item.short) } else { item.short.as_str() };
+                    let w = (f.wide(code, 12.0, 700) + 12.0).ceil().max(30.0);
+                    (code, w, active)
+                })
+                .collect();
+            let name_w = f.wide(&l.name, 13.0, 600).min(180.0).ceil() + 1.0;
+            let chips_w: f32 = chips.iter().map(|(_, w, _)| *w + 5.0).sum();
+            let natural = 14.0 + 16.0 + 9.0 + chips_w + 4.0 + name_w + 16.0;
+            let side = ((wide - natural) / 2.0).max(0.0);
+            f.gap(14.0 + side);
+            f.icon(g::KEYBOARD, 16.0, c.accent);
+            f.gap(9.0);
+            for (code, w, active) in chips {
+                f.add(w, |ui, r| {
+                    let chip = r.center(w, 24.0);
+                    ui.p.fill(chip, 8.0, if active { c.accent } else { c.track });
+                    ui.center(code, chip, 12.0, if active { 700 } else { 600 }, if active { c.on_accent } else { c.dim });
+                });
+                f.gap(5.0);
+            }
+            f.gap(4.0);
+            f.add(name_w, |ui, r| ui.text(&l.name, r, 13.0, 600, c.text));
+            f.gap(16.0 + side);
         }
         Pill::Hint => {
             let Some(Hint { glyph, what, how, .. }) = &st.hint else { return };
@@ -1637,8 +1676,12 @@ fn brief(f: &mut Flow, st: &State, what: Pill) {
         Pill::Volume => level(f, volume_glyph(st), st.louder.as_ref().map_or(if st.sound.muted { 0.0 } else { st.sound.volume }, |l| l.1)),
         Pill::Light => level(f, g::SUN, st.light.map_or(0.0, |l| l.0)),
         Pill::Keyboard => {
-            let l = st.keyboard.layout().map_or("", |l| &l.short);
-            f.add(PILL_H, |ui, r| ui.center(l, r, 14.0, 600, c.text));
+            let l = st.keyboard.layout().map_or("", |l| st.keyboard.sign.unwrap_or(&l.short));
+            f.add(PILL_H, |ui, r| {
+                let chip = r.center((r.w - 8.0).max(24.0), 26.0);
+                ui.p.fill(chip, 8.0, c.accent);
+                ui.center(l, chip, 13.0, 700, c.on_accent);
+            });
         }
         Pill::Hint => sign(f, st.hint.as_ref().map_or(g::BELL, |h| h.glyph)),
         Pill::Shot => sign(f, g::CAMERA),

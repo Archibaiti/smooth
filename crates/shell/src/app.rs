@@ -1058,6 +1058,10 @@ impl App {
                         self.close(false);
                     }
                 }
+                if self.st.keyboard_until.is_some_and(|t| t <= now) {
+                    self.st.keyboard_until = None;
+                    self.dirty |= topic::KEYBOARD;
+                }
                 self.shot_expires();
                 self.dirty |= topic::PILL | topic::NOTES;
             }
