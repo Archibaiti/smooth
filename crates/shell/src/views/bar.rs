@@ -147,7 +147,7 @@ pub fn draw(ui: &mut Ui, i: Island) {
         s.tip = match i {
             // A number alone says neither which limit it is nor whether that much is used or left.
             Island::Ai => Some(s.detail.clone()).filter(|d| !d.is_empty()),
-            Island::ShowDesktop => Some(s.label.clone()),
+            Island::ShowDesktop | Island::Sound => Some(s.label.clone()),
             // What was left out, and which number it is.
             i if i.meter() && (upright || st.cfg.bar.meters != Meters::Full) => Some(format!("{} · {}", s.label, s.detail)),
             Island::ScreenTime | Island::Github if upright => Some([s.label.as_str(), &s.detail].join(" · ").trim_end_matches(" · ").into()),
@@ -266,6 +266,10 @@ fn whole(st: &State, i: Island, monitor: isize) -> Option<(String, Act)> {
         Island::Github => w("GitHub"),
         Island::ScreenTime => w("Screen time"),
         Island::Wallpaper => w("Wallpaper"),
+        Island::Sound => {
+            let label = st.sound.devices.iter().find(|d| d.id == st.sound.device).map(|d| d.name.clone()).unwrap_or_else(|| tr("Sound").into());
+            Some((label, Act::Open(What::Menu(Menu::Sound))))
+        }
         Island::ShowDesktop => Some((super::settings::island_name(i).into(), Act::ShowDesktop)),
         Island::Status | Island::Apps | Island::Tray | Island::Desktops => None,
     }
@@ -635,6 +639,18 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
         Island::Apps => return apps(f, st, ctx),
         Island::Tray => return tray(f, st, ctx),
         Island::Desktops => return desks(f, st),
+        Island::Sound => {
+            let glyph = if st.sound.muted {
+                g::MUTE
+            } else {
+                match st.sound.devices.iter().find(|d| d.id == st.sound.device) {
+                    Some(d) if d.headphones => g::HEADPHONES,
+                    Some(_) => g::SPEAKER,
+                    None => volume_glyph(st),
+                }
+            };
+            return f.add(H, |ui, r| ui.p.icon(glyph, r, 18.0, if st.sound.muted { c.dim } else { c.text }));
+        }
         Island::ShowDesktop => return f.add(H, |ui, r| ui.p.icon(g::SCREEN, r, 18.0, c.text)),
         Island::Status => {
             f.gap(6.0);
@@ -1741,6 +1757,17 @@ mod tests {
         use super::*;
         let st = State::new(Default::default(), plain());
         assert!(matches!(whole(&st, Island::ShowDesktop, 0), Some((_, Act::ShowDesktop))));
+    }
+
+    #[test]
+    fn sound_button_opens_output_menu() {
+        use super::*;
+        let mut st = State::new(Default::default(), plain());
+        st.sound.devices.push(smooth_platform::audio::Device { id: "dev-1".into(), name: "Headphones".into(), headphones: true });
+        st.sound.device = "dev-1".into();
+        let (label, act) = whole(&st, Island::Sound, 0).unwrap();
+        assert_eq!(label, "Headphones");
+        assert!(matches!(act, Act::Open(What::Menu(Menu::Sound))));
     }
 
     #[test]

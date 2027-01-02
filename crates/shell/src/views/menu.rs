@@ -271,6 +271,28 @@ fn items(st: &State, ctx: Ctx, m: &Menu) -> Vec<Option<Item>> {
             v.extend([None, i(g::SETTINGS, tr("Language settings"), Act::Url("ms-settings:regionlanguage".into()))]);
             v
         }
+        Menu::Sound => {
+            let mut v: Vec<_> = st
+                .sound
+                .devices
+                .iter()
+                .map(|d| {
+                    let glyph = if d.id == st.sound.device {
+                        g::CHECK
+                    } else if d.headphones {
+                        g::HEADPHONES
+                    } else {
+                        g::SPEAKER
+                    };
+                    i(glyph, &d.name, Act::Output(d.id.clone()))
+                })
+                .collect();
+            if v.is_empty() {
+                v.push(i(NONE, tr("No output"), Act::None));
+            }
+            v.extend([None, i(g::SLIDERS, tr("Volume mixer"), Act::Open(What::Quick(Quick::Sound))), i(g::SETTINGS, tr("Sound"), Act::Url("ms-settings:sound".into()))]);
+            v
+        }
         Menu::AtRest => {
             let now = st.cfg.pill.at_rest;
             let line = |(which, label): (AtRest, &str)| i(if now == which { g::CHECK } else { NONE }, label, Act::Set(std::rc::Rc::new(move |c| c.pill.at_rest = which)));

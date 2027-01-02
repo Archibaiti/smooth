@@ -101,6 +101,8 @@ pub enum Menu {
     Date,
     /// The layouts of the keyboard to choose from.
     Keyboard,
+    /// Audio output devices to choose from.
+    Sound,
     /// What the pill can show at rest.
     AtRest,
     /// What the web is searched with.

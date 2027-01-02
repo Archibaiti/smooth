@@ -1143,7 +1143,7 @@ impl App {
             let steps = self.steps.turn(turn.delta, turn.fine, Instant::now());
             return self.next_desk(-steps as isize);
         }
-        if matches!(island, Some(Island::Pill | Island::Status)) {
+        if matches!(island, Some(Island::Pill | Island::Status | Island::Sound)) {
             // Fine wheels send many small steps.
             self.turned += turn.delta;
             if keyboard {
