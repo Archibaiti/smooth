@@ -1420,7 +1420,7 @@ impl App {
                 let was = self.st.bright.replace(v);
                 smooth_platform::indicator::told(v, was.is_some_and(|b| b != v));
                 // The slider in the panel follows.
-                if matches!(self.panel(), Some(What::Quick(_))) && !matches!(&self.grab, crate::input::Grab::Slide(Slide::Brightness(_), ..)) {
+                if matches!(self.panel(), Some(What::Quick(_) | What::Widget(Island::Brightness))) && !matches!(&self.grab, crate::input::Grab::Slide(Slide::Brightness(_), ..)) {
                     let _ = self.to.light.send(power::Cmd::Refresh);
                 }
                 if was.is_none() {
@@ -3045,6 +3045,9 @@ impl App {
             What::Update if self.st.update.release.is_none() => self.look_for_update(),
             What::Weather => self.st.forecast = 0,
             What::Widget(Island::Wallpaper) => jobs::wallpapers(&self.link),
+            What::Widget(Island::Brightness) => {
+                let _ = self.to.light.send(power::Cmd::Refresh);
+            }
             What::Widget(Island::Ai) => self.after(Tick::Limits, 0),
             What::Widget(Island::ScreenTime) => {
                 self.st.screen_day = 0;

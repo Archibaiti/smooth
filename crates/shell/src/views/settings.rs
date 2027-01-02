@@ -328,6 +328,7 @@ pub fn island_name(i: Island) -> &'static str {
         Island::Github => "GitHub",
         Island::ScreenTime => tr("Screen time"),
         Island::Wallpaper => tr("Wallpaper"),
+        Island::Brightness => tr("Brightness"),
         Island::ShowDesktop => tr("Show desktop"),
     }
 }
@@ -447,7 +448,7 @@ fn keys_of(p: Page) -> &'static [&'static str] {
             "home.remind_minutes",
             "home.ring",
         ],
-        Page::Quick => &["quick.tiles", "quick.percent", "quick.all_screens", "quick.chime", "quick.drives"],
+        Page::Quick => &["quick.tiles", "quick.percent", "quick.all_screens", "quick.screen_order", "quick.chime", "quick.drives"],
         Page::Search => &[
             "search.engine",
             "search.files",
@@ -1029,6 +1030,34 @@ fn quick(l: &mut List) {
     l.toggle(tr("Show percentages"), "", st.cfg.quick.percent, |c| c.quick.percent ^= true);
     l.toggle(tr("One brightness slider for all screens"), "", st.cfg.quick.all_screens, |c| c.quick.all_screens ^= true);
     l.toggle(tr("Sound after changing the volume"), "", st.cfg.quick.chime, |c| c.quick.chime ^= true);
+    if !st.cfg.quick.all_screens && st.displays.len() > 1 {
+        l.section(tr("Brightness"));
+        let keys: Vec<String> = st.displays.iter().map(|d| d.key.clone()).collect();
+        let refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+        let order = st.cfg.quick.ordered_screens(&refs);
+        for (pos, &idx) in order.iter().enumerate() {
+            let d = &st.displays[idx];
+            let Some(r) = l.card(&d.name, "", 76.0) else { continue };
+            let mut a = rect(r.right() - ROW_PAD - 68.0, r.cy() - 16.0, 68.0, 32.0);
+            for (there, back, glyph, label) in [(pos > 0, true, g::UP, tr("Move up")), (pos + 1 < order.len(), false, g::DOWN, tr("Move down"))] {
+                let b = a.cut_left(34.0).center(32.0, 32.0);
+                if there {
+                    let keys_owned = keys.clone();
+                    let key = d.key.clone();
+                    l.ui.icon_button(
+                        b,
+                        glyph,
+                        label,
+                        Act::Set(Rc::new(move |c| {
+                            let refs: Vec<&str> = keys_owned.iter().map(String::as_str).collect();
+                            c.quick.step_screen(&refs, &key, back);
+                        })),
+                    )
+                    .detail = d.name.clone();
+                }
+            }
+        }
+    }
 }
 
 /// `places`: whether there is another one before and after it, if it is shown.

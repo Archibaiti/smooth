@@ -90,9 +90,57 @@ pub fn tray_panel(ui: &mut Ui) {
     let mut a = ui.p.area().inset(7.0, 7.0);
     tray_rows(ui, &mut a, &icons, across(icons.len()));
 }
+pub fn brightness_size(st: &State, ctx: Ctx) -> (f32, f32) {
+    let n = brightness_list(st, ctx).len();
+    let body = if n == 0 { 44.0 } else { n as f32 * 48.0 - 10.0 };
+    (350.0, (PAD * 2.0 + 34.0 + body).min(ctx.h - 90.0))
+}
+pub fn brightness_panel(ui: &mut Ui) {
+    let (st, c) = (ui.st, ui.c);
+    let mut a = ui.p.area().inset(PAD, PAD);
+    let mut head = a.cut_top(28.0);
+    ui.icon_button(head.cut_right(28.0).center(28.0, 28.0), g::SETTINGS, tr("Settings"), Act::Open(What::Settings(Page::Quick)));
+    ui.text(tr("Brightness"), head, 15.0, 600, c.text);
+    a.cut_top(6.0);
+    let screens = brightness_list(st, ui.ctx);
+    if screens.is_empty() {
+        ui.empty(a, g::SUN, tr("Brightness"), "");
+        return;
+    }
+    let many = screens.len() > 1;
+    for (s, name) in screens {
+        let r = a.cut_top(38.0);
+        let label = if many { name.as_str() } else { tr("Brightness") };
+        ui.slider(r, s.level, Some(g::SUN), label, Slide::Brightness(s.monitor));
+        if many {
+            slider_label(ui, r, s.level, &name);
+        }
+        level(ui, r, s.level, &percent(s.level));
+        a.cut_top(10.0);
+    }
+}
 fn brightness(st: &State, ctx: Ctx) -> Option<&smooth_platform::power::Screen> {
     let all = || st.screens.first().filter(|_| st.cfg.quick.all_screens);
     st.screens.iter().find(|s| s.monitor == ctx.monitor).or_else(all)
+}
+fn brightness_list(st: &State, ctx: Ctx) -> Vec<(&smooth_platform::power::Screen, String)> {
+    if st.screens.is_empty() {
+        return vec![];
+    }
+    if st.cfg.quick.all_screens {
+        return brightness(st, ctx).into_iter().map(|s| (s, tr("Brightness").to_string())).collect();
+    }
+    let entries: Vec<(&smooth_platform::power::Screen, String, String)> = st
+        .screens
+        .iter()
+        .enumerate()
+        .map(|(i, s)| match st.displays.iter().find(|d| d.monitor == s.monitor) {
+            Some(d) => (s, d.key.clone(), d.name.clone()),
+            None => (s, s.monitor.to_string(), tr("Screen {}").replace("{}", &(i + 1).to_string())),
+        })
+        .collect();
+    let keys: Vec<&str> = entries.iter().map(|e| e.1.as_str()).collect();
+    st.cfg.quick.ordered_screens(&keys).into_iter().map(|i| (entries[i].0, entries[i].2.clone())).collect()
 }
 
 #[test]
@@ -226,7 +274,7 @@ fn foot_height(st: &State) -> f32 {
 pub fn size(st: &State, ctx: Ctx, q: Quick) -> (f32, f32) {
     let h = match q {
         Quick::Main => {
-            let sliders = 1.0 + brightness(st, ctx).is_some() as u8 as f32;
+            let sliders = 1.0 + brightness_list(st, ctx).len() as f32;
             PAD * 2.0 + tiles_height(tiles(st, true).len(), WIDE) + sliders * 48.0 + small_height(st) + drives_height(st) + foot_height(st)
         }
         Quick::Wifi | Quick::Bluetooth => 440.0,
@@ -467,6 +515,19 @@ fn level(ui: &mut Ui, r: Rect, v: f32, text: &str) {
     }
 }
 
+/// The monitor name inside a brightness slider. The filled part may reach into the text, which changes its colour there.
+fn slider_label(ui: &mut Ui, r: Rect, v: f32, name: &str) {
+    let (mut rest, c) = (r, ui.c);
+    let full = rest.cut_left(r.h + (r.w - r.h) * v.clamp(0.0, 1.0));
+    let right_pad = if ui.st.cfg.quick.percent { 58.0 } else { 14.0 };
+    let area = rect(r.x + r.h + 2.0, r.y, (r.w - r.h - right_pad - 2.0).max(0.0), r.h);
+    for (part, ink) in [(full, c.on_accent), (rest, c.text)] {
+        ui.p.clip(part);
+        ui.text(name, area, 12.5, 600, ink);
+        ui.p.unclip();
+    }
+}
+
 fn main(ui: &mut Ui, mut a: Rect) {
     let (st, c) = (ui.st, ui.c);
     let all = tiles(st, true);
@@ -478,9 +539,15 @@ fn main(ui: &mut Ui, mut a: Rect) {
         }
         area.cut_top(8.0);
     }
-    if let Some(s) = brightness(st, ui.ctx) {
+    let screens = brightness_list(st, ui.ctx);
+    let many = screens.len() > 1;
+    for (s, name) in screens {
         let r = a.cut_top(38.0);
-        ui.slider(r, s.level, Some(g::SUN), tr("Brightness"), Slide::Brightness(s.monitor));
+        let label = if many { name.as_str() } else { tr("Brightness") };
+        ui.slider(r, s.level, Some(g::SUN), label, Slide::Brightness(s.monitor));
+        if many {
+            slider_label(ui, r, s.level, &name);
+        }
         level(ui, r, s.level, &percent(s.level));
         a.cut_top(10.0);
     }
@@ -994,5 +1061,52 @@ mod tests {
         let (area, whole) = out.body.unwrap();
         let list = easel.draw(&st, ctx, (area.w, whole), |ui| body(ui, Quick::Main));
         assert!(area.h < whole && list.spots.last().unwrap().r.bottom() == whole);
+    }
+    #[test]
+    fn brightness_list_follows_screen_order() {
+        use crate::ui::tests::{screen, state, Easel};
+        let mut st = state();
+        let ctx = screen(1080.0);
+        let base_h = size(&st, ctx, Quick::Main).1;
+        st.displays = vec![Display { monitor: 1, key: "disp-a".into(), name: "Main Display".into() }, Display { monitor: 2, key: "disp-b".into(), name: "Side Display".into() }];
+        st.screens = vec![smooth_platform::power::Screen { monitor: 1, level: 0.4 }, smooth_platform::power::Screen { monitor: 2, level: 0.8 }];
+        assert_eq!(size(&st, ctx, Quick::Main).1, base_h + 96.0);
+        st.cfg.quick.screen_order = vec!["disp-b".into(), "disp-a".into()];
+        let list = brightness_list(&st, ctx);
+        assert_eq!(list.iter().map(|(s, n)| (s.monitor, n.as_str())).collect::<Vec<_>>(), vec![(2, "Side Display"), (1, "Main Display")]);
+        let out = Easel::new().draw(&st, ctx, size(&st, ctx, Quick::Main), |ui| draw(ui, Quick::Main));
+        let drawn: Vec<isize> = out
+            .spots
+            .iter()
+            .filter_map(|s| match s.act {
+                Act::Slide(Slide::Brightness(m)) => Some(m),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(drawn, vec![2, 1]);
+        st.cfg.quick.all_screens = true;
+        assert_eq!(brightness_list(&st, ctx).len(), 1);
+        assert_eq!(size(&st, ctx, Quick::Main).1, base_h + 48.0);
+    }
+    #[test]
+    fn brightness_panel_draws_all_monitors_in_order() {
+        use crate::ui::tests::{screen, state, Easel};
+        let mut st = state();
+        let ctx = screen(1080.0);
+        st.displays = vec![Display { monitor: 1, key: "disp-a".into(), name: "Main Display".into() }, Display { monitor: 2, key: "disp-b".into(), name: "Side Display".into() }];
+        st.screens = vec![smooth_platform::power::Screen { monitor: 1, level: 0.4 }, smooth_platform::power::Screen { monitor: 2, level: 0.8 }];
+        st.cfg.quick.screen_order = vec!["disp-b".into(), "disp-a".into()];
+        let sz = brightness_size(&st, ctx);
+        let out = Easel::new().draw(&st, ctx, sz, brightness_panel);
+        let drawn: Vec<isize> = out
+            .spots
+            .iter()
+            .filter_map(|s| match s.act {
+                Act::Slide(Slide::Brightness(m)) => Some(m),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(drawn, vec![2, 1]);
+        assert!(out.spots.iter().any(|s| matches!(s.act, Act::Open(What::Settings(Page::Quick)))));
     }
 }

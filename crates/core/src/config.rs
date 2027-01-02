@@ -226,6 +226,7 @@ pub enum Island {
     Wallpaper,
     Tray,
     Desktops,
+    Brightness,
     ShowDesktop,
 }
 
@@ -245,6 +246,7 @@ impl Island {
         Island::Wallpaper,
         Island::Tray,
         Island::Desktops,
+        Island::Brightness,
         Island::ShowDesktop,
     ];
     /// Those that measure the computer.
@@ -924,6 +926,8 @@ pub struct QuickCfg {
     pub chime: bool,
     /// What can be pulled out, while there is something.
     pub drives: bool,
+    /// Display keys in the order their brightness sliders appear. New screens come last.
+    pub screen_order: Vec<String>,
 }
 
 impl QuickCfg {
@@ -941,6 +945,37 @@ impl QuickCfg {
         if let Some(to) = if back { n.checked_sub(1) } else { Some(n + 1) }.and_then(|m| alike.get(m)) {
             self.tiles.swap(alike[n], *to);
         }
+    }
+    /// Indices into keys, ordered by screen_order with any new displays last.
+    pub fn ordered_screens(&self, keys: &[&str]) -> Vec<usize> {
+        let mut out = Vec::with_capacity(keys.len());
+        for saved in &self.screen_order {
+            if let Some(i) = keys.iter().position(|k| *k == saved) {
+                if !out.contains(&i) {
+                    out.push(i);
+                }
+            }
+        }
+        for i in 0..keys.len() {
+            if !out.contains(&i) {
+                out.push(i);
+            }
+        }
+        out
+    }
+    /// Move a display up or down among the connected ones while preserving saved disconnected displays.
+    pub fn step_screen(&mut self, keys: &[&str], key: &str, back: bool) {
+        let mut order = self.ordered_screens(keys);
+        let Some(pos) = order.iter().position(|&i| keys[i] == key) else { return };
+        let Some(to) = if back { pos.checked_sub(1) } else { Some(pos + 1) }.filter(|&m| m < order.len()) else { return };
+        order.swap(pos, to);
+        let mut next: Vec<String> = order.into_iter().map(|i| keys[i].to_owned()).collect();
+        for saved in &self.screen_order {
+            if !keys.contains(&saved.as_str()) && !next.contains(saved) {
+                next.push(saved.clone());
+            }
+        }
+        self.screen_order = next;
     }
 }
 
@@ -1202,6 +1237,7 @@ impl Default for QuickCfg {
             all_screens: false,
             chime: false,
             drives: true,
+            screen_order: vec![],
         }
     }
 }
@@ -1981,5 +2017,25 @@ mod tests {
             assert_eq!(["0", "35.4", "-3", "1000.0", "nan", "\"dark\""].map(of), [0.0, 35.0, 0.0, 100.0, 100.0, 100.0]);
         }
         assert_eq!(Config::parse("[look]\naccent = \"windows\"\n").look.accent, "windows");
+    }
+
+    #[test]
+    fn screen_order_moves_and_preserves_other_displays() {
+        let mut q = QuickCfg::default();
+        assert_eq!(q.ordered_screens(&["a", "b", "c"]), vec![0, 1, 2]);
+        // Boundary moves are no-ops.
+        q.step_screen(&["a", "b", "c"], "a", true);
+        assert_eq!(q.ordered_screens(&["a", "b", "c"]), vec![0, 1, 2]);
+        q.step_screen(&["a", "b", "c"], "c", false);
+        assert_eq!(q.ordered_screens(&["a", "b", "c"]), vec![0, 1, 2]);
+        // Move "c" up twice and verify new display "d" lands at the end.
+        q.step_screen(&["a", "b", "c"], "c", true);
+        q.step_screen(&["a", "b", "c"], "c", true);
+        assert_eq!(q.ordered_screens(&["a", "b", "c"]), vec![2, 0, 1]);
+        assert_eq!(q.ordered_screens(&["a", "b", "c", "d"]), vec![2, 0, 1, 3]);
+        // Reordering connected displays preserves disconnected ones in screen_order.
+        q.screen_order = vec!["unplugged".into(), "b".into(), "a".into()];
+        q.step_screen(&["a", "b"], "a", true);
+        assert_eq!(q.screen_order, vec!["a", "b", "unplugged"]);
     }
 }
