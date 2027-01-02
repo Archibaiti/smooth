@@ -236,6 +236,7 @@ pub struct Overlay {
     feeler: SpriteVisual,
     /// One piece of glass from side to side, under the islands.
     band: Option<Glass>,
+    band_on: bool,
     /// A window fills this screen, up to the bar.
     pub filled: bool,
     /// The thin line where a hidden bar is, and its colour.
@@ -336,6 +337,7 @@ impl Overlay {
             _target: target,
             feeler,
             band: None,
+            band_on: false,
             line: None,
             filled: false,
             bars,
@@ -511,6 +513,18 @@ impl Overlay {
         let (all, deep) = (self.whole_screen(), (layout::strip(st) * self.scale).round());
         self.edge.place(all, Seat { at: -over, len: self.edge.turn(all).0 + 2.0 * over, off: -over, deep: deep + over })
     }
+    /// Collapsed pill shape spanning the visible islands, for smooth spring expand/collapse.
+    fn band_collapsed(&self, st: &State) -> Shape {
+        let all = self.whole_screen();
+        let (span, deep) = (self.edge.turn(all).0, (layout::strip(st) * self.scale).round());
+        let (lo, hi) = self.bar.iter().filter(|b| self.side.shows(b.0)).fold((f32::MAX, f32::MIN), |(a, b), (_, s)| {
+            let pos = self.edge.turn((s.rect.x, s.rect.y)).0 * self.scale;
+            let len = self.edge.turn((s.rect.w, s.rect.h)).0 * self.scale;
+            (a.min(pos), b.max(pos + len))
+        });
+        let (at, len) = if hi > lo { (lo, (hi - lo).max(deep)) } else { (span * 0.3, span * 0.4) };
+        Shape { rect: self.edge.place(all, Seat { at, len, off: 0.0, deep }), radius: deep / 2.0 }
+    }
     /// Is this point, in units of the interface, on the bar while that is one piece? There may be no island there.
     pub fn on_band(&self, st: &State, x: f32, y: f32) -> bool {
         self.whole(st) && self.band_place(st, 0.0).contains(x * self.scale, y * self.scale)
@@ -529,23 +543,32 @@ impl Overlay {
         }
         self.feeler.SetIsVisible(live)
     }
-    /// One strip of glass with everything on it, or a piece for each island.
+    /// One strip of glass from side to side under the separated islands.
     fn unite(&mut self, st: &State, motion: Motion, held: Option<Island>) -> Result<()> {
         let (whole, time) = (self.whole(st), motion.popover());
         if whole && self.band.is_none() {
             let b = Glass::new(&self.gfx, (self.m.w as f32, self.m.h as f32))?;
+            let (ax, ay) = self.edge.anchor();
+            b.set_anchor(ax, ay)?;
             b.style(&self.style, &st.pal)?;
             b.flat()?;
             self.bars.Children()?.InsertAtBottom(&b.root)?;
             self.band = Some(b);
         }
+        let full = Shape { rect: self.band_place(st, 4.0), radius: 0.0 };
+        let changed = std::mem::replace(&mut self.band_on, whole) != whole;
         if let Some(b) = &self.band {
-            // Past the edges of the screen, so that its rim only shows towards the windows.
-            b.move_to(Shape { rect: self.band_place(st, 4.0), radius: 0.0 }, None)?;
-            match (whole, b.visible()) {
-                (true, false) => b.fade_in(time)?,
-                (false, true) => b.fade_out(time)?,
-                _ => {}
+            if changed && whole {
+                if !b.visible() {
+                    b.move_to(self.band_collapsed(st), None)?;
+                }
+                b.fade_in(time)?;
+                b.move_to(full, motion.panel())?;
+            } else if changed && !whole {
+                b.move_to(self.band_collapsed(st), motion.retreat())?;
+                b.fade_out(time)?;
+            } else if whole && b.target() != full {
+                b.move_to(full, None)?;
             }
         }
         // Islands that are leaving stay as they are.

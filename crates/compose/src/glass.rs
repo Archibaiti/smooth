@@ -378,13 +378,14 @@ impl Glass {
     pub fn freshen(&self) -> Result<()> {
         fade(&self.veil, Some(1.0), 0.0, Duration::from_millis(1500), Duration::ZERO)
     }
-    /// Only what is in it can be seen, because it lies on glass that is there for several.
+    /// Keep each island's capsule rim, soft shadow and subtle tint while lying on the shared backing strip.
     pub fn bare(&self, on: bool, time: Duration) -> Result<()> {
         if self.bare.replace(on) == on {
             return Ok(());
         }
-        let parts: [Visual; 4] = [self.shadow.cast()?, self.backdrop.cast()?, self.tint.cast()?, self.rim.cast()?];
-        parts.iter().try_for_each(|v| fade(v, None, if on { 0.0 } else { 1.0 }, time, Duration::ZERO))
+        let parts: [(Visual, f32); 4] =
+            [(self.shadow.cast()?, if on { 0.45 } else { 1.0 }), (self.backdrop.cast()?, if on { 0.0 } else { 1.0 }), (self.tint.cast()?, if on { 0.45 } else { 1.0 }), (self.rim.cast()?, 1.0)];
+        parts.iter().try_for_each(|(v, to)| fade(v, None, *to, time, Duration::ZERO))
     }
     /// It ends where windows begin, so it throws no shadow on them.
     pub fn flat(&self) -> Result<()> {
